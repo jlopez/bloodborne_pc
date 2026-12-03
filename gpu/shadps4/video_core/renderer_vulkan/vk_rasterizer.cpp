@@ -1004,6 +1004,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+    runtime.MarkDrawAccesses(); // bbport: HoistPassTransfers
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
@@ -1168,6 +1169,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         object_motion->BindParameters(pipeline->GetLayout());
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (scheduler.WillBeginRendering(state)) {
+        runtime.NotePassBegin(); // bbport: HoistPassTransfers
+    }
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -1259,6 +1263,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+    runtime.MarkDrawAccesses(); // bbport: HoistPassTransfers
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
     const u32 max_count = indirect.max_count;
@@ -1320,6 +1325,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         object_motion->BindParameters(pipeline->GetLayout());
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (scheduler.WillBeginRendering(state)) {
+        runtime.NotePassBegin(); // bbport: HoistPassTransfers
+    }
     scheduler.BeginRendering(state);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
@@ -1807,6 +1815,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
 
     if (uses_dma) {
+        // bbport: HoistPassTransfers cannot know which memory such shaders reach.
+        runtime.NoteUnknownBufferAccess();
         buffer_cache.SynchronizeDmaBuffers();
         fault_process_pending = true;
     }

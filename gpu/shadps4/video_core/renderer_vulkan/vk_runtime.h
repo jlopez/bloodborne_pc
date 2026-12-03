@@ -97,6 +97,44 @@ public:
 
     void FlushBarriers();
 
+    /// bbport (HoistPassTransfers): the buffer ranges the open render pass's commands use are
+    /// the ones passed to IsBufferAccessed() from the first draw of the pass on (every buffer
+    /// a draw binds is checked there). The rasterizer marks where each draw's checks start and
+    /// when a draw begins a new pass; draws whose shaders reach memory through addresses
+    /// (DMA) make the pass's accesses unknown.
+    void MarkDrawAccesses() {
+        draw_accesses_start = pass_accesses.size();
+        draw_unknown_access = false;
+    }
+    void NoteUnknownBufferAccess() {
+        pass_unknown_access = draw_unknown_access = true;
+    }
+    void NotePassBegin();
+    /// Whether commands using these two buffer ranges ([start, end)) can be recorded ahead of
+    /// the open render pass (Scheduler::RecordBeforePass): none of the pass's commands use them.
+    [[nodiscard]] bool HoistableBeforePass(const VideoCore::Buffer* a, u64 a_start, u64 a_end,
+                                           const VideoCore::Buffer* b, u64 b_start,
+                                           u64 b_end) const;
+
+private:
+    /// Records a buffer copy ahead of the open render pass when the pass's commands use
+    /// neither side; false when it cannot (the caller ends the pass).
+    bool HoistCopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
+                         std::span<const vk::BufferCopy> copies);
+    bool PassUses(const VideoCore::Buffer* handle, u64 start, u64 end) const;
+
+    struct PassAccess {
+        const VideoCore::Buffer* buffer;
+        u64 start;
+        u64 end; ///< exclusive
+    };
+    std::vector<PassAccess> pass_accesses;
+    size_t draw_accesses_start = 0;
+    u64 noted_pass = 0; ///< Scheduler::PassSerial() of the pass NotePassBegin() was for
+    bool pass_unknown_access = true;
+    bool draw_unknown_access = true;
+
+public:
     /// bbport: runs before this thread changes image state (layouts, pending image
     /// barriers): the rasterizer joins its texture binding helper there (BindHelper).
     void SetImageAccessHook(void (*hook)(void*), void* context) {

@@ -114,6 +114,9 @@ void Runtime::TickFrame() {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
+    if (HoistCopyBuffer(src, dst, copies)) {
+        return;
+    }
     scheduler.EndRendering("buffer copy (vkCmdCopyBuffer: upload, download or DMA)");
 
     // bbport: many regions (HLE copy shaders) are tracked as one bounding range per buffer:
@@ -860,8 +863,99 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     backing = new_backing;
 }
 
+void Runtime::NotePassBegin() {
+    // The draw beginning the pass bound its buffers while the previous pass was open: its
+    // accesses are kept, the earlier ones dropped.
+    pass_accesses.erase(pass_accesses.begin(),
+                        pass_accesses.begin() +
+                            std::min(draw_accesses_start, pass_accesses.size()));
+    draw_accesses_start = 0;
+    pass_unknown_access = draw_unknown_access;
+    // Called right before the rasterizer begins it. Passes begun elsewhere (host passes) do not
+    // report their accesses: no transfer is hoisted ahead of them.
+    noted_pass = scheduler.PassSerial() + 1;
+}
+
+bool Runtime::PassUses(const VideoCore::Buffer* handle, u64 start, u64 end) const {
+    for (const auto& access : pass_accesses) {
+        if (access.buffer == handle && access.start < end && start < access.end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Runtime::HoistableBeforePass(const VideoCore::Buffer* a, u64 a_start, u64 a_end,
+                                  const VideoCore::Buffer* b, u64 b_start, u64 b_end) const {
+    return scheduler.CanRecordBeforePass() && scheduler.PassSerial() == noted_pass &&
+           !pass_unknown_access && !PassUses(a, a_start, a_end) && !PassUses(b, b_start, b_end);
+}
+
+bool Runtime::HoistCopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
+                              std::span<const vk::BufferCopy> copies) {
+    if (copies.empty() || !scheduler.CanRecordBeforePass()) {
+        return false;
+    }
+    // Neither side may be used by the pass's commands so far: they ran before the copy and
+    // must not see it (dst), or may have written its source (src). Bounding ranges.
+    u64 src_min = ~0ULL, src_max = 0, dst_min = ~0ULL, dst_max = 0;
+    for (const auto& copy : copies) {
+        src_min = std::min<u64>(src_min, copy.srcOffset);
+        src_max = std::max<u64>(src_max, copy.srcOffset + copy.size);
+        dst_min = std::min<u64>(dst_min, copy.dstOffset);
+        dst_max = std::max<u64>(dst_max, copy.dstOffset + copy.size);
+    }
+    if (!HoistableBeforePass(src, src_min, src_max, dst, dst_min, dst_max)) {
+        return false;
+    }
+    // Full barriers on both sides instead of the tracker's: earlier work against the copy,
+    // the copy against everything after it (the pass included). Barriers outside a pass cost
+    // no measurable GPU time on KosmicKrisp; a render pass split costs ~30 us plus reloads.
+    scheduler.RecordBeforePass([src_handle = src->Handle(), dst_handle = dst->Handle(),
+                                regions = boost::container::small_vector<vk::BufferCopy, 4>(
+                                    copies.begin(), copies.end())](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 before = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead |
+                             vk::AccessFlagBits2::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+        cmdbuf.copyBuffer(src_handle, dst_handle, static_cast<u32>(regions.size()),
+                          regions.data());
+        const vk::MemoryBarrier2 after = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    });
+    if (CmdCapture::On()) [[unlikely]] {
+        const CmdCapture::Scope capture_scope{"hoisted ahead of the open render pass (bbport)"};
+        u64 bytes = 0;
+        for (const auto& copy : copies) {
+            bytes += copy.size;
+        }
+        CmdCapture::Copy("copyBuffer", {src, copies[0].srcOffset}, {dst, copies[0].dstOffset},
+                         bytes, u32(copies.size()));
+    }
+    return true;
+}
+
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
+    // bbport: HoistPassTransfers (MarkDrawAccesses). Bounded: a pass that binds more than
+    // this many ranges keeps its transfers in place. Not recorded while hoisting is off (an
+    // access missed then makes the pass unknown).
+    if (!Scheduler::HoistPassTransfers()) {
+        pass_unknown_access = draw_unknown_access = true;
+    } else if (pass_accesses.size() < 16384) {
+        pass_accesses.push_back({handle, offset, offset + size});
+    } else {
+        pass_unknown_access = draw_unknown_access = true;
+    }
     const AddressRange range = {
         .resource = reinterpret_cast<u64>(handle),
         .range_start = offset,

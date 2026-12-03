@@ -73,6 +73,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     }
     EndRendering("target change (the next pass has other attachments or attachment state)");
     is_rendering = true;
+    ++pass_serial;
     render_state = new_state;
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
@@ -128,6 +129,14 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         current_cmdbuf.beginRendering(rendering_info);
         return;
     }
+    // bbport: HoistPassTransfers. The pass's commands, from its begin, wait for its end; the
+    // commands before it go to the recording thread as usual (RecordBeforePass).
+    if (IsRecordingDeferred() && HoistPassTransfers()) {
+        if (!record_chunk->Empty()) {
+            RetireChunk();
+        }
+        pass_held = true;
+    }
     // The attachment infos live on this stack frame: the recorded closure keeps copies.
     Record([info = rendering_info, color_attachments, depth_attachment,
             stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
@@ -151,6 +160,23 @@ void Scheduler::EndRendering(const char* reason) {
     }
     is_rendering = false;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    ReleaseHeldPass();
+}
+
+void Scheduler::ReleaseHeldPass() {
+    if (!pass_held) {
+        return;
+    }
+    pass_held = false;
+    // Order: what was recorded before the pass (and ahead of it), then the pass. record_chunk
+    // (the pass's last commands) stays current and goes on as the tail of the stream.
+    if (live_chunk && !live_chunk->Empty()) {
+        full_chunks.push_back(std::move(live_chunk));
+    }
+    for (auto& chunk : held_chunks) {
+        full_chunks.push_back(std::move(chunk));
+    }
+    held_chunks.clear();
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -208,7 +234,9 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     }
     BbCopy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+    // bbport: ahead of a held render pass, with the host copies (RecordHostCopy): it must not
+    // wait for the pass's end.
+    RecordLive([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
             done->fetch_add(1, std::memory_order_release);
@@ -234,7 +262,9 @@ void Scheduler::WaitDeferredSignals() {
 
 void Scheduler::RecordHostCopy(const BbCopy::Item& item) {
     HostCopyJob* job = &host_copy_jobs.emplace_back(item);
-    Record([job, this, seq = ++host_copies_issued](vk::CommandBuffer) {
+    // bbport: guest memory copies into staging have no order with GPU commands (submissions
+    // wait for them), so they run ahead of a held render pass (and stay in issue order).
+    RecordLive([job, this, seq = ++host_copies_issued](vk::CommandBuffer) {
         if (job->Claim()) {
             job->Run();
         }
@@ -304,6 +334,29 @@ void Scheduler::KickRecording(bool force) {
     }
     // Callers kick where nobody holds the raw command buffer: deferral resumes.
     direct_mode = false;
+    if (pass_held) {
+        // bbport: only what goes ahead of the held pass (RecordBeforePass) can run now.
+        if (live_chunk && !live_chunk->Empty() && (force || !full_chunks.empty())) {
+            full_chunks.push_back(std::move(live_chunk));
+        }
+        if (full_chunks.empty()) {
+            return;
+        }
+        bool wake;
+        {
+            std::scoped_lock lk{recorder_mutex};
+            for (auto& chunk : full_chunks) {
+                recorder_queue.push_back(std::move(chunk));
+            }
+            wake = recorder_sleeping;
+            queued_chunks.store(recorder_queue.size(), std::memory_order_release);
+        }
+        full_chunks.clear();
+        if (wake) {
+            recorder_cv.notify_one();
+        }
+        return;
+    }
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
     if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024) {
         return;
@@ -340,6 +393,8 @@ void Scheduler::SyncRecording() {
     if (!recording_threaded) {
         return;
     }
+    // bbport: the caller records directly or waits for everything recorded so far.
+    ReleaseHeldPass();
     KickRecording(true);
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
