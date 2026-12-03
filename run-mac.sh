@@ -67,6 +67,17 @@ if [[ ${BB_AUTO_RENDER_RES:-} == 1 ]]; then
     unset BB_RENDER_RES BB_OUTPUT_RES BB_AUTO_RENDER_RES
 fi
 fps=${BB_FPS:-uncap}
+# The menu's frame cap (bbport.ini frame_cap, as run.py): read at every start, so a cap changed
+# in the menu holds after the in-game restart. A BB_FPS_LIMIT given for the first start is kept.
+if [[ ${BB_AUTO_FPS_LIMIT:-} == 1 || -z ${BB_FPS_LIMIT:-} ]]; then
+    unset BB_FPS_LIMIT
+    if [[ -f $BB_CONFIG ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            if [[ $line =~ ^frame_cap=([0-9]+)$ ]]; then export BB_FPS_LIMIT=${BASH_REMATCH[1]}; fi
+        done < "$BB_CONFIG"
+    fi
+    export BB_AUTO_FPS_LIMIT=1
+fi
 scaled_render='' scaled_output=''
 if [[ -z ${BB_RENDER_RES:-} ]]; then
     read -r scaled_render scaled_output < <("$PYTHON" scripts/patches.py --print-scaled --settings "$BB_CONFIG") || true
