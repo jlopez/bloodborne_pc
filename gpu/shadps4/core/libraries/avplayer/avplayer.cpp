@@ -8,8 +8,36 @@
 #include "core/libraries/libs.h"
 
 #include <string_view>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace Libraries::AvPlayer {
+
+// bbport: BB_AVPLAYER_TRACE=1 (diagnostics) logs the game's AvPlayer calls (polled results
+// when they change) and the events sent to it, on a millisecond clock; off, one flag test.
+bool AvTraceOn() { static const bool on = std::getenv("BB_AVPLAYER_TRACE") != nullptr; return on; }
+long long AvTraceMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+#define AVTRACE(...)                                                                    \
+    do {                                                                                \
+        if (AvTraceOn()) {                                                              \
+            std::fprintf(stderr, "AVTRACE %lld ", AvTraceMs());                         \
+            std::fprintf(stderr, __VA_ARGS__);                                          \
+            std::fputc('\n', stderr);                                                   \
+        }                                                                               \
+    } while (0)
+#define AVCHANGE(name, value)                                                           \
+    do {                                                                                \
+        static long long last_ = -1;                                                    \
+        const long long v_ = (long long)(value);                                        \
+        if (AvTraceOn() && v_ != last_) {                                               \
+            last_ = v_;                                                                 \
+            AVTRACE("%s -> %lld", name, v_);                                            \
+        }                                                                               \
+    } while (0)
 
 s32 PS4_SYSV_ABI sceAvPlayerAddSource(AvPlayerHandle handle, const char* filename) {
     LOG_TRACE(Lib_AvPlayer, "filename = {}", filename);
@@ -39,7 +67,9 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+    AVTRACE("Close %p", (void*)handle);
     delete handle;
+    AVTRACE("Close done");
     return ORBIS_OK;
 }
 
@@ -48,7 +78,9 @@ u64 PS4_SYSV_ABI sceAvPlayerCurrentTime(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
-    return handle->CurrentTime();
+    const u64 t = handle->CurrentTime();
+    AVCHANGE("CurrentTime/s", t / 1000);
+    return t;
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerDisableStream(AvPlayerHandle handle, u32 stream_id) {
@@ -72,7 +104,9 @@ bool PS4_SYSV_ABI sceAvPlayerGetAudioData(AvPlayerHandle handle, AvPlayerFrameIn
     if (handle == nullptr || p_info == nullptr) {
         return false;
     }
-    return handle->GetAudioData(*p_info);
+    const bool r = handle->GetAudioData(*p_info);
+    AVCHANGE("GetAudioData", r);
+    return r;
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerGetStreamInfo(AvPlayerHandle handle, u32 stream_id,
@@ -98,7 +132,9 @@ bool PS4_SYSV_ABI sceAvPlayerGetVideoDataEx(AvPlayerHandle handle,
     if (handle == nullptr || video_info == nullptr) {
         return false;
     }
-    return handle->GetVideoData(*video_info);
+    const bool r = handle->GetVideoData(*video_info);
+    AVCHANGE("GetVideoDataEx", r);
+    return r;
 }
 
 AvPlayerHandle PS4_SYSV_ABI sceAvPlayerInit(AvPlayerInitData* data) {
@@ -149,7 +185,9 @@ bool PS4_SYSV_ABI sceAvPlayerIsActive(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return false;
     }
-    return handle->IsActive();
+    const bool r = handle->IsActive();
+    AVCHANGE("IsActive", r);
+    return r;
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerJumpToTime(AvPlayerHandle handle, uint64_t time) {
@@ -226,6 +264,7 @@ s32 PS4_SYSV_ABI sceAvPlayerStart(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+    AVTRACE("Start");
     return handle->Start();
 }
 
@@ -234,6 +273,7 @@ s32 PS4_SYSV_ABI sceAvPlayerStop(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+    AVTRACE("Stop");
     // bbport: guest code calls this and cannot unwind a C++ exception.
     try {
         return handle->Stop();
