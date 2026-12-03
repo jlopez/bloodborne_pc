@@ -306,9 +306,16 @@ struct BufferStats {
     u64 calls = 0;
 };
 /// 256 MiB regions; 1 MiB inside the hot 0x104xxxxxxx window (the engine's frame data).
+/// bbport(mac): that window is the runtime's guest range start (USER_MIN) + 1 GiB; the range
+/// starts at 0x7000000000 on macOS.
+#ifdef __APPLE__
+constexpr u64 HotWindow = 0x704;
+#else
+constexpr u64 HotWindow = 0x104;
+#endif
 BufferStats& Stats();
 void NoteHotUse(VAddr address, u32 size) {
-    if ((address >> 28) != 0x104) {
+    if ((address >> 28) != HotWindow) {
         return;
     }
     auto& st = Stats();
@@ -323,7 +330,7 @@ void NoteHotUse(VAddr address, u32 size) {
     }
 }
 u64 RegionKey(VAddr address) {
-    return (address >> 28) == 0x104 ? (address >> 20) | (1ull << 40) : address >> 28;
+    return (address >> 28) == HotWindow ? (address >> 20) | (1ull << 40) : address >> 28;
 }
 bool BufferStatsEnabled() {
     static const bool enabled = [] {

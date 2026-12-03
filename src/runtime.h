@@ -11,6 +11,9 @@ typedef bb_jmp_buf sigjmp_buf;
 #else
 #include <setjmp.h>
 #endif
+#ifdef __APPLE__
+#include "compat_mac.h"
+#endif
 /* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
 extern __thread sigjmp_buf *runtime_fault_recover;
 /* Restarts the game (in-game settings menu, render resolution change). */
@@ -80,6 +83,17 @@ void runtime_thread_keys_cleanup(void);
 /* Guest-visible errno values are FreeBSD's. */
 int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
+/* Host objects the guest keeps pointers to (thread, mutex and rwlock handles, TLS blocks): below
+ * 1 TiB, like everything else the guest sees. Linux (non-PIE brk heap, probe.c) and Windows
+ * (--disable-high-entropy-va) heaps are low already; macOS's malloc is not (compat_mac.c).
+ * Blocks are zeroed and 64-byte aligned there. */
+#ifdef __APPLE__
+void *runtime_guest_calloc(size_t count, size_t size);
+void runtime_guest_free(void *p);
+#else
+#define runtime_guest_calloc calloc
+#define runtime_guest_free free
+#endif
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);

@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <time.h>
+#include <sched.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -29,6 +30,8 @@ typedef struct Rwlock {
 #define DEAD 0x80000000u
 #ifdef _WIN32
 #define chunk_alloc(size) _aligned_malloc(size,64)
+#elif defined(__APPLE__)
+#define chunk_alloc(size) runtime_guest_calloc(1,size) /* low, 64-byte aligned */
 #else
 #define chunk_alloc(size) aligned_alloc(64,size)
 #endif
@@ -142,9 +145,23 @@ static int take(Rwlock *r, int writer, int attempt) {
     return writer ? pthread_rwlock_wrlock(&r->native) : pthread_rwlock_rdlock(&r->native);
 }
 static void give(Rwlock *r, int writer) { (void)writer; pthread_rwlock_unlock(&r->native); }
+#ifdef __APPLE__
+/* No timed rwlock waits on macOS either: tried until the deadline as on Windows. */
+static int take_until(Rwlock *r, int writer, const struct timespec *deadline) {
+    for (unsigned tries=0;;++tries) {
+        if (!take(r,writer,1)) return 0;
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME,&now);
+        if (now.tv_sec>deadline->tv_sec || (now.tv_sec==deadline->tv_sec && now.tv_nsec>=deadline->tv_nsec)) return ETIMEDOUT;
+        if (tries<64) sched_yield();
+        else { struct timespec nap={0,1000000}; nanosleep(&nap,NULL); }
+    }
+}
+#else
 static int take_until(Rwlock *r, int writer, const struct timespec *deadline) {
     return writer ? pthread_rwlock_timedwrlock(&r->native,deadline) : pthread_rwlock_timedrdlock(&r->native,deadline);
 }
+#endif
 #endif
 static ABI int32_t rw_init(Rwlock **out, void *const *attr, const char *name) {
     (void)name;

@@ -1,4 +1,4 @@
-// bbport: SDL3 window for the Vulkan swapchain (X11 or Wayland).
+// bbport: SDL3 window for the Vulkan swapchain (X11, Wayland, Windows; macOS: Metal layer).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -72,7 +72,13 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width_);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height_);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+#ifdef __APPLE__
+    // bbport(mac): the Vulkan surface is made from the window's CAMetalLayer (below); a Vulkan
+    // window would make SDL load a Vulkan library of its own.
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_METAL_BOOLEAN, true);
+#else
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
+#endif
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, full);
     base_title = title;
     window = SDL_CreateWindowWithProperties(props);
@@ -96,6 +102,15 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
         window_info.type = WindowSystemType::Windows;
         window_info.render_surface = SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
         on_hdr_display = SDL_GetBooleanProperty(wp, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    } else
+#endif
+#ifdef __APPLE__
+    // bbport(mac): a Metal view over the window, its layer for VK_EXT_metal_surface (as
+    // upstream shadPS4's sdl_window.cpp). On the main thread, where the window was created.
+    if (driver && !std::strcmp(driver, "cocoa")) {
+        window_info.type = WindowSystemType::Metal;
+        window_info.render_surface = SDL_Metal_GetLayer(SDL_Metal_CreateView(window));
+        ASSERT_MSG(window_info.render_surface, "No Metal layer: {}", SDL_GetError());
     } else
 #endif
     if (driver && !std::strcmp(driver, "x11")) {

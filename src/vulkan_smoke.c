@@ -3,10 +3,23 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __APPLE__
+#include <limits.h>
+#include <string.h>
+#include <mach-o/dyld.h>
+#endif
 #define CHECK(call) do { VkResult r = (call); if (r != VK_SUCCESS) { \
     fprintf(stderr, "Vulkan: %s returned %d\n", #call, r); exit(1); } } while (0)
 
 int vulkan_smoke(void) {
+#ifdef __APPLE__
+    /* The driver's manifest sits next to the executable, as the renderer expects (vk_platform.cpp). */
+    char path[PATH_MAX]; uint32_t length = sizeof(path);
+    if (!getenv("VK_DRIVER_FILES") && !_NSGetExecutablePath(path, &length)) {
+        char *slash = strrchr(path, '/');
+        if (slash) { *slash = 0; setenv("VK_DRIVER_FILES", path, 1); }
+    }
+#endif
     VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName="Bloodborne native probe", .apiVersion=VK_API_VERSION_1_0};
     VkInstanceCreateInfo ici = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app};
     VkInstance instance; CHECK(vkCreateInstance(&ici, NULL, &instance));

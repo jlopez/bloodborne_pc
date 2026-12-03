@@ -123,6 +123,17 @@ unsigned char* MapNear(unsigned char* image) {
                                    PAGE_READWRITE)) {
             return static_cast<unsigned char*>(p);
         }
+#elif defined(__APPLE__)
+        // bbport(mac): no MAP_FIXED_NOREPLACE; the hint is taken when the range is free, a block
+        // placed elsewhere is given back.
+        void* p = mmap(reinterpret_cast<void*>(hint), BlockSize, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == reinterpret_cast<void*>(hint)) {
+            return static_cast<unsigned char*>(p);
+        }
+        if (p != MAP_FAILED) {
+            munmap(p, BlockSize);
+        }
 #else
         void* p = mmap(reinterpret_cast<void*>(hint), BlockSize, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
