@@ -12,6 +12,7 @@
 #include <functional>
 
 #include "bbport_copy.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_toggles.h"
 #include "common/assert.h"
@@ -70,7 +71,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
-    EndRendering();
+    EndRendering("target change (the next pass has other attachments or attachment state)");
     is_rendering = true;
     render_state = new_state;
 
@@ -117,6 +118,11 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pDepthAttachment = db.has_depth ? &depth_attachment : nullptr,
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::PassBegin(*this, render_state, color_attachments.data(),
+                              render_state.num_color_attachments, rendering_info.pDepthAttachment,
+                              rendering_info.pStencilAttachment);
+    }
 
     if (!recording_threaded) {
         current_cmdbuf.beginRendering(rendering_info);
@@ -136,9 +142,12 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     });
 }
 
-void Scheduler::EndRendering() {
+void Scheduler::EndRendering(const char* reason) {
     if (!is_rendering) {
         return;
+    }
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::PassEnd(*this, reason);
     }
     is_rendering = false;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
@@ -392,6 +401,7 @@ void Scheduler::Flush() {
 }
 
 void Scheduler::Finish() {
+    const CmdCapture::Scope capture_scope{"finish (submit, then wait for the GPU)"};
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
@@ -407,12 +417,24 @@ void Scheduler::WaitSubmitted() {
 }
 
 void Scheduler::Wait(u64 tick) {
-    if (tick >= work_semaphore.CurrentTick()) {
+    const bool flush = tick >= work_semaphore.CurrentTick();
+    if (flush) {
         // Make sure we are not waiting for the current tick without signalling
+        const CmdCapture::Scope capture_scope{"wait for work not submitted yet"};
         SubmitInfo info{};
         Flush(info);
     }
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
+    if (CmdCapture::On()) [[unlikely]] {
+        const auto start = std::chrono::steady_clock::now();
+        work_semaphore.Wait(tick);
+        CmdCapture::GpuWait(*this, tick,
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count(),
+                            flush);
+        return;
+    }
     work_semaphore.Wait(tick);
 }
 
@@ -477,7 +499,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         on_submit(info);
     }
 
-    EndRendering();
+    EndRendering("queue submit");
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
@@ -521,6 +543,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         .pSignalSemaphores = info.signal_semas.data(),
     };
 
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::Submit(*this, signal_value, info.num_wait_semas, info.num_signal_semas);
+    }
     ImGui::Core::TextureManager::Submit();
     auto submit_result = execution_queue.submit(submit_info, info.fence);
     if (submit_result == vk::Result::eErrorDeviceLost) {

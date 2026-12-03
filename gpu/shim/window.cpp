@@ -13,6 +13,7 @@
 #include "bbport_overlay.h"
 #include "bbport_prompts.h"
 #include "bloodborne_cam.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 namespace Frontend {
 
@@ -291,6 +292,22 @@ bool WindowSDL::PollEvents() {
             }
             if (scancode == reload_scancode.load(std::memory_order_relaxed)) {
                 reload_requested.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            // bbport: BB_CAPTURE_KEY (default F9, "none": off) captures the next frame's
+            // command lists (vk_command_capture.h). F9 is never a game binding (reserved by
+            // runtime_input_config.c); BB_PAD_RECORD uses it too, so the two share the key.
+            static const SDL_Scancode capture_scancode = [] {
+                const char* name = std::getenv("BB_CAPTURE_KEY");
+                if (name && (std::strcmp(name, "none") == 0 || std::strcmp(name, "off") == 0)) {
+                    return SDL_SCANCODE_UNKNOWN;
+                }
+                const SDL_Scancode found = SDL_GetScancodeFromName(name && name[0] ? name : "F9");
+                return found != SDL_SCANCODE_UNKNOWN ? found : SDL_SCANCODE_F9;
+            }();
+            if (capture_scancode != SDL_SCANCODE_UNKNOWN &&
+                event.key.scancode == capture_scancode) {
+                Vulkan::CmdCapture::Arm("key (BB_CAPTURE_KEY)");
                 continue;
             }
         }

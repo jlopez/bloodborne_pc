@@ -2,7 +2,9 @@
 // bbport: frame analyzer. Creating the file named by BB_CAPTURE_TRIGGER records the next full
 // frame: every render pass (targets, depth, draw count, shaders, sampled textures) and compute
 // dispatch, in order, plus the buffer that was presented. Input for placing a temporal
-// upscaler (scene color, depth, motion vectors, UI) in Bloodborne's frame.
+// upscaler (scene color, depth, motion vectors, UI) in Bloodborne's frame. This text analyzer
+// runs only with BB_CAPTURE_DIR set; the trigger file (and BB_CAPTURE_KEY) always arms the
+// command list capture (vk_command_capture.h).
 
 #pragma once
 
@@ -12,6 +14,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 namespace VideoCore {
 struct ImageInfo;
@@ -29,9 +32,11 @@ public:
     static void AddDisplayBuffer(VAddr address);
     static bool IsDisplayBuffer(VAddr address);
 
-    /// GPU thread: whether passes are being looked at (armed or recording; cheap).
+    /// GPU thread: whether passes are being looked at (armed or recording; cheap). Also while
+    /// a command list capture is pending: the memo fast paths are off, so draws report their
+    /// bindings.
     static bool Active() {
-        return state.load(std::memory_order_relaxed) != Idle;
+        return state.load(std::memory_order_relaxed) != Idle || CmdCapture::Pending();
     }
     /// GPU thread, at every draw/dispatch: starts or ends a recording at frame boundaries.
     static void Poll();

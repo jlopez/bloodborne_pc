@@ -4,6 +4,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_info.h"
@@ -251,8 +252,12 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
 
     const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal);
 
-    scheduler.EndRendering();
+    scheduler.EndRendering("texture detiling (compute)");
     runtime.FlushBarriers();
+    if (Vulkan::CmdCapture::On()) [[unlikely]] {
+        Vulkan::CmdCapture::Copy("detile (compute dispatch)", {in_buffer, in_offset},
+                                 {staging.buffer, staging.offset}, info.guest_size, 1);
+    }
 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = in_buffer->Handle(),

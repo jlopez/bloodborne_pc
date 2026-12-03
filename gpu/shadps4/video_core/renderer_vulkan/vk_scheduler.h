@@ -668,6 +668,9 @@ private:
 
 class Scheduler {
 public:
+    /// bbport: this scheduler's name in command list captures ("draw", "present", "flip").
+    const char* capture_name = "other";
+
     /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
     explicit Scheduler(const Instance& instance, bool threaded_recording = false,
                        vk::Queue execution_queue = {});
@@ -708,8 +711,9 @@ public:
     /// Starts a new rendering scope with provided state.
     void BeginRendering(const RenderState& new_state);
 
-    /// Ends current rendering scope.
-    void EndRendering();
+    /// Ends current rendering scope. bbport: `reason` names why for the command list capture
+    /// (vk_command_capture.h); a string literal.
+    void EndRendering(const char* reason = nullptr);
 
     /// Sets a function to be called on every scheduler submission.
     void SetSubmitCallback(SubmitFunc&& on_submit) {

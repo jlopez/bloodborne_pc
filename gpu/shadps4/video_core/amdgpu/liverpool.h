@@ -24,6 +24,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/regs.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 namespace Vulkan {
 class Rasterizer;
@@ -215,11 +216,15 @@ private:
         Handle handle;
     };
 
+    /// bbport: `tag` locates the buffers in guest memory for command list captures.
     Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 seq = NoSeq,
-                         std::shared_ptr<const BbCommandBufferCopy> command_copy = {});
-    Task ProcessCeUpdate(std::span<const u32> ccb);
+                         std::shared_ptr<const BbCommandBufferCopy> command_copy = {},
+                         Vulkan::CmdCapture::SubmitTag tag = {});
+    Task ProcessCeUpdate(std::span<const u32> ccb, Vulkan::CmdCapture::SubmitTag tag = {},
+                         bool nested = false);
     template <bool is_indirect = false>
-    Task ProcessCompute(std::span<const u32> acb, u32 vqid);
+    Task ProcessCompute(std::span<const u32> acb, u32 vqid,
+                        Vulkan::CmdCapture::SubmitTag tag = {});
 
     void ProcessCommands();
     void Process(std::stop_token stoken);

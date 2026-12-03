@@ -1061,7 +1061,7 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
         failed = true;
         return;
     }
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     vk::Image source = color.GetImage();
     vk::ImageLayout source_layout = vk::ImageLayout::eTransferSrcOptimal;
     if (reduced) {
@@ -1123,7 +1123,7 @@ void TemporalUpscaler::OnSceneComposite() {
     if (w != width || h != height || !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         return;
     }
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     if (reduced) {
         VideoCore::ImageViewInfo ci;
         ci.format = color.info.pixel_format;
@@ -1240,7 +1240,7 @@ void TemporalUpscaler::Run() {
     const auto color_view =
         CachedView(color, vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor);
 
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -1474,7 +1474,7 @@ void TemporalUpscaler::CaptureFrameGen() {
     // top-left of the guest targets (startup resolution patch), or all of them.
     u32 w = depth.info.size.width, h = depth.info.size.height;
     vk::ImageView depth_view{};
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     if (!scaled_session && scene_targets.Reduced() && scene_targets.EligibleScene(depth)) {
         VideoCore::ImageViewInfo view;
         view.format = depth.info.pixel_format;
@@ -1532,7 +1532,7 @@ void TemporalUpscaler::CaptureHudless(VideoCore::ImageId color) {
     if (!Rgba8(image.info.pixel_format)) {
         return;
     }
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
                     vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
     runtime.FlushBarriers();
@@ -1547,7 +1547,7 @@ void TemporalUpscaler::CaptureHudlessUi() {
         return;
     }
     // The background is in the UI image (General): copied before the UI draws into it.
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     const auto cmdbuf = scheduler.CommandBuffer();
     vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1772,7 +1772,7 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
 }
 
 void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     const auto aspect = vk::ImageAspectFlagBits::eDepth |
         (ui_depth_format == vk::Format::eD32SfloatS8Uint ? vk::ImageAspectFlagBits::eStencil
                                                       : vk::ImageAspectFlags{});
@@ -2033,7 +2033,7 @@ void TemporalUpscaler::RunScaled() {
         runtime.FlushBarriers();
     }
 
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     auto cmdbuf = scheduler.CommandBuffer();
     Fsr4Upscaler::Image produced{vk::Image(output_image), *output_view, ow, oh,
                                  vk::Format::eR16G16B16A16Sfloat};
@@ -2313,7 +2313,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         });
         display.views.clear();
     }
-    scheduler.EndRendering();
+    scheduler.EndRendering("upscaler (host pass or dispatch)");
     const vk::ImageMemoryBarrier2 b{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eNone,
@@ -2349,7 +2349,7 @@ bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
     }
     if (!ui_read_barrier) {
         ui_read_barrier = true;
-        scheduler.EndRendering();
+        scheduler.EndRendering("upscaler (host pass or dispatch)");
         const vk::ImageMemoryBarrier2 b{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
@@ -2390,7 +2390,7 @@ bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
     }
     if (dump_remaining > 0) {
         --dump_remaining;
-        scheduler.EndRendering();
+        scheduler.EndRendering("upscaler (host pass or dispatch)");
         const bool bgra = display.format == vk::Format::eB8G8R8A8Unorm ||
                           display.format == vk::Format::eB8G8R8A8Srgb;
         DumpImages(instance, scheduler, scheduler.CommandBuffer(), dump_index++,

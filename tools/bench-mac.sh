@@ -18,7 +18,9 @@
 #   CL 3840x2160, FSR 3.1 Quality, live_resolution=1
 # Environment: MEASURE (s, default 75), SETTLE (s after the world appears, default 30),
 #   TAG (suffix for the log names, default r1), BENCH_UNCAP=1 (BB_FPS_LIMIT=0 and Immediate
-#   present mode; on KosmicKrisp presentation still holds 60 Hz, see the report).
+#   present mode; on KosmicKrisp presentation still holds 60 Hz, see the report),
+#   CAPTURE=1 (a command list capture, vk_command_capture.h, at the title screen and one after
+#   the measurement, through the trigger file; they land in out/mac/bench-user/captures/).
 #
 # Limits: macOS only (Vision OCR and CoreGraphics through tools/bench-mac-win.swift, built here
 # with swiftc). The menu checks read menu texts by OCR, not which item is highlighted: it relies
@@ -119,6 +121,20 @@ press() { # press TOKEN: held 0.3 s, then released (the game polls the file ever
     echo "  $(date +%T) press $1" >> "$marks"
 }
 alive() { kill -0 "$pid" 2>/dev/null; }
+capture_frame() { # capture_frame WHAT: one command list capture through the trigger file
+    [[ ${CAPTURE:-0} == 1 ]] || return 0
+    local before t0=$SECONDS
+    before=$(grep -c 'Command capture: .*frame.json' "$log")
+    : > "$trigger"
+    while alive && (( SECONDS - t0 < 30 )); do
+        if (( $(grep -c 'Command capture: .*frame.json' "$log") > before )); then
+            echo "  $(date +%T) capture ($1): $(grep 'Command capture: .*frame.json' "$log" | tail -1)" >> "$marks"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "  $(date +%T) capture ($1): none written in 30 s" >> "$marks"
+}
 draws_now() { # draws/frame of the latest Frame stats line
     grep 'Frame stats' "$log" | tail -1 | sed -nE 's/.* ([0-9]+) draws\/frame.*/\1/p'
 }
@@ -138,6 +154,7 @@ navigate() { # title -> Play Offline -> Continue -> world; 0 when the world is d
     # Logos, then the title with Play Online / Play Offline (Offline highlighted here).
     wait_text 'Play Offline' 240 title || { echo "no title screen"; return 1; }
     sleep 2
+    capture_frame title
     press cross
     # The main menu of the offline game: Continue (highlighted), Load Game, New Game, ...
     wait_text 'Load Game' 40 menu || { echo "no main menu after Play Offline"; return 1; }
@@ -196,6 +213,9 @@ run_config() {
     rm -rf "$bench/savedata" && cp -Rp "$user/savedata" "$bench/savedata"
     local extra=''
     if [[ ${BENCH_UNCAP:-0} == 1 ]]; then extra='BB_FPS_LIMIT=0 BB_PRESENT_MODE=Immediate'; fi
+    trigger=$root/$dir/$name.capture-trigger
+    rm -f "$trigger"
+    if [[ ${CAPTURE:-0} == 1 ]]; then extra="$extra BB_CAPTURE_TRIGGER=$trigger"; fi
     # BB_TIMEOUT is the loader's own watchdog, a safety net (exit 138); the script stops the game.
     env $extra BB_USER_DIR=$bench BB_CONFIG=$bench/bbport.ini BB_PAD_FILE="$pad" BB_FRAME_STATS=1 \
         BB_INPUT_CONFIG="$input_ini" BB_MENU_KEY=none BB_MENU_PAD=off \
@@ -232,6 +252,7 @@ run_config() {
     rss_kb=$(ps -o rss= -p "$pid" | tr -d ' ')
     shot "$dir/$name-world.png"
     echo "  $(date +%T) measured" >> "$marks"
+    capture_frame world
     stop_game
     # What the start script and the renderer say they set up (proof the configuration took effect).
     local setup

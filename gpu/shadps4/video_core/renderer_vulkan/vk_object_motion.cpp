@@ -232,7 +232,7 @@ void ObjectMotion::OnFrameStart() {
     }
     params_used = 0;
     written = false;
-    scheduler.EndRendering();
+    scheduler.EndRendering("object motion vectors (host work)");
     // Last frame's stores must be visible to this frame's loads. Also finish old reads
     // before the ping-pong half they reference is reused for writes.
     scheduler.Record([](vk::CommandBuffer cmd) {
@@ -427,7 +427,7 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     attachment.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
     if (!written || image_layout != vk::ImageLayout::eColorAttachmentOptimal) {
         // Clear once per frame; later reads must not erase the validity of this history.
-        scheduler.EndRendering();
+        scheduler.EndRendering("object motion vectors (host work)");
         const vk::ImageMemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,

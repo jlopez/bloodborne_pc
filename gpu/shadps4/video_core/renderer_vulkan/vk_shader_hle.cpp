@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/host_shaders/buffer_multi_copy_comp.h"
 #include "bbport_copy_shader.h"
@@ -106,7 +107,7 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     if (auto* profiler = GpuProfiler::Get()) {
         profiler->Mark(0xC0B1ull, [] { return std::string{"copy shader HLE: barrier + dispatch"}; });
     }
-    scheduler.EndRendering();
+    scheduler.EndRendering("guest copy shader: host multi-copy dispatch (vk_shader_hle)");
     const u64 src_size = src_max - src_min, dst_size = dst_max - dst_min;
     if (runtime.IsBufferAccessed(src, src_min, src_size) ||
         runtime.IsBufferAccessed(dst, dst_min, dst_size, true)) {
@@ -327,8 +328,12 @@ bool IsShaderHLE(u64 pgm_hash) {
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     switch (info.pgm_hash) {
-    case COPY_SHADER_HASH:
+    case COPY_SHADER_HASH: {
+        // bbport: command list capture: the transfers recorded for it.
+        const CmdCapture::Scope capture_scope{
+            "guest copy shader run as host copies (vk_shader_hle)"};
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
+    }
     default:
         return false;
     }
