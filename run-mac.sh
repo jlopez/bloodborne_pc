@@ -11,6 +11,8 @@
 #   BB_MENU_PAD   l3+r3 (default, both sticks pressed), back+start or off
 #   BB_FPS        uncap (default), 90, 60 or 30 (unpatched)
 #   BB_LOG        log file (default out/mac/user/last_run.log); "-" writes to the terminal
+#   BB_DISPLAY    display the window opens on: an index (0 = first) or part of its name, any
+#                 case ("lg", "built-in"); the log lists the displays and the one chosen
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 data=out/mac

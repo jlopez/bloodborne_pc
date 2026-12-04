@@ -70,14 +70,10 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
             .bindingCount = static_cast<u32>(bindings.size()),
             .pBindings = bindings.data(),
         }));
-        const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                          .offset = 0,
-                                          .size = sizeof(u32)};
+        // bbport: no push constants (buffer_multi_copy.comp): one workgroup per region.
         p.layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount = 1,
             .pSetLayouts = &*p.set_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &range,
         }));
         const auto module = CompileSPV(BUFFER_MULTI_COPY_COMP, device);
         p.pipeline = Check(device.createComputePipelineUnique(
@@ -126,8 +122,6 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipe.pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipe.layout, 0, writes);
-        cmdbuf.pushConstants(*pipe.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(count),
-                             &count);
         cmdbuf.dispatch(count, 1, 1);
     };
     // bbport: HoistPassTransfers. Ahead of the open render pass when its draws use neither

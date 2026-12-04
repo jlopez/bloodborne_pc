@@ -76,7 +76,9 @@ enum : std::uint64_t {
     ArenaRelease = 1ull << 60,
     // Buffer copies and uploads that the open render pass does not depend on are recorded
     // ahead of its begin instead of ending it (Scheduler::RecordBeforePass).
-    HoistPassTransfers = 1ull << 61, // opt-in: BB_HOIST_PASS_TRANSFERS=1
+    HoistPassTransfers = 1ull << 61, // default on macOS; BB_HOIST_PASS_TRANSFERS=0/1/2
+    // Set: the copy shader's multi-copy dispatches are not hoisted (BB_HOIST_PASS_TRANSFERS=1).
+    HoistPassDispatches = 1ull << 62,
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
 inline bool Disabled(std::uint64_t bit) {

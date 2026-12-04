@@ -796,15 +796,25 @@ public:
         return pass_held && is_rendering && HoistPassTransfers();
     }
 
-    /// bbport: BB_HOIST_PASS_TRANSFERS=1 turns HoistPassTransfers on for buffer copies, =2
-    /// also for the copy shader's multi-copy dispatches (not run yet). Off by default until the
-    /// image comparison and soak runs are done; toggle bit 61 turns it off at run time.
+    /// bbport: HoistPassTransfers for buffer copies (level 1) and for the copy shader's
+    /// multi-copy dispatches (level 2). BB_HOIST_PASS_TRANSFERS=0, 1 or 2 picks it; at run time
+    /// toggle bit 61 turns it off and bit 62 (HoistPassDispatches) the dispatches only. Valid
+    /// Vulkan anywhere, but a gain where each render pass costs a GPU kick and an attachment
+    /// load/store (tile-based GPUs): level 2 by default on macOS (KosmicKrisp), validated there
+    /// (images, soak, captures); off elsewhere until measured on desktop GPUs.
     static int HoistLevel() {
         static const int level = [] {
             const char* env = std::getenv("BB_HOIST_PASS_TRANSFERS");
+#ifdef __APPLE__
+            return env ? std::atoi(env) : 2;
+#else
             return env ? std::atoi(env) : 0;
+#endif
         }();
-        return BbToggle::Disabled(BbToggle::HoistPassTransfers) ? 0 : level;
+        if (BbToggle::Disabled(BbToggle::HoistPassTransfers)) {
+            return 0;
+        }
+        return BbToggle::Disabled(BbToggle::HoistPassDispatches) ? std::min(level, 1) : level;
     }
     static bool HoistPassTransfers() {
         return HoistLevel() >= 1;
