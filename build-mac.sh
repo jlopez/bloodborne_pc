@@ -58,11 +58,13 @@ build_deps() {
             { tail -20 "$build/$name.log" >&2; echo "$name failed (log: $build/$name.log)" >&2; exit 1; }
         touch "$build/$name.done"
     }
-    # SDL3 (stage 1 built it the same way; kept when present).
+    # SDL3. With CMAKE_FIND_FRAMEWORK=NEVER it compiles the controller code but leaves the
+    # GameController and CoreHaptics frameworks out of sdl3.pc, and bb-probe fails to link.
     if [[ ! -f $deps/lib/libSDL3.a ]]; then
         fetch sdl3 SDL3-3.4.18.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz \
             9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3
-        cmake_dep sdl3 "$src/sdl3/SDL3-3.4.18" -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+        cmake_dep sdl3 "$src/sdl3/SDL3-3.4.18" -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DCMAKE_FIND_FRAMEWORK=FIRST   # SDL finds GameController and CoreHaptics with find_library
     fi
     fetch vulkan-headers Vulkan-Headers-vulkan-sdk-1.4.363.0.tar.gz \
         https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz \
@@ -90,6 +92,10 @@ build_deps() {
     cmake_dep vma "$src/vma/VulkanMemoryAllocator-3.5.0"
     cmake_dep xxhash "$src/xxhash/xxHash-0.8.4/build/cmake" -DXXHASH_BUILD_XXHSUM=OFF
     # Zydis with its Zycore from the zycore-c release (the Zydis archive has no submodules).
+    # Zycore is also installed on its own: built as Zydis's subdirectory it is left out of the
+    # install, and Zydis's package file (find_dependency(Zycore)) then fails in the GPU build.
+    cmake_dep zycore "$src/zycore/zycore-c-1.5.1" -DZYCORE_BUILD_SHARED_LIB=OFF -DZYCORE_BUILD_EXAMPLES=OFF \
+        -DZYCORE_BUILD_TESTS=OFF
     cmake_dep zydis "$src/zydis/zydis-4.1.1" -DZYDIS_BUILD_SHARED_LIB=OFF -DZYDIS_BUILD_EXAMPLES=OFF \
         -DZYDIS_BUILD_TOOLS=OFF -DZYDIS_BUILD_DOXYGEN=OFF -DZYAN_ZYCORE_PATH="$src/zycore/zycore-c-1.5.1"
     # Boost: headers only (container, intrusive, icl, pool, asio).
