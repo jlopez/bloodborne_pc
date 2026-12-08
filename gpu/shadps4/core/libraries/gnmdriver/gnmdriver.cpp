@@ -2307,6 +2307,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
             return patch_result;
         }
 
+        // bbport: command list capture: which call the buffers came with.
+        Vulkan::CmdCapture::BeginGuestCall(Vulkan::CmdCapture::Call::SubmitAndFlip);
         result = PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
                                const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
     }
@@ -2350,6 +2352,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
 
+    Vulkan::CmdCapture::BeginGuestCall(Vulkan::CmdCapture::Call::SubmitCommandBuffers); // bbport
     return PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
                          const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
 }

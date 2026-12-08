@@ -1,0 +1,49 @@
+From: bbport
+Subject: [PATCH] ffx_vk: device-local memory on unified-memory GPUs
+
+KosmicKrisp (Apple GPUs) exposes one memory type, device-local and host-visible.
+findMemoryTypeIndex skipped host-visible types for device-local-only requests and
+found none, so every FSR 3 context failed with FFX_ERROR_BACKEND_API_ERROR.
+---
+diff --git a/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp b/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp
+index d3e4eac..89b076f 100644
+--- a/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp
++++ b/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp
+@@ -426,6 +426,11 @@ uint32_t findMemoryTypeIndex(
+     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+ 
+     uint32_t bestCandidate = UINT32_MAX;
++    // bbport: unified-memory GPUs (Apple through KosmicKrisp: one type, device-local and
++    // host-visible) have no device-local type without host visibility. The skip below then
++    // left nothing and the FSR 3 context failed; such a type is taken when it is the only one.
++    uint32_t hostVisibleLocal = UINT32_MAX;
++    VkMemoryPropertyFlags hostVisibleLocalProperties = 0;
+ 
+     for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
+         const VkMemoryPropertyFlags memoryProperties = memProperties.memoryTypes[i].propertyFlags;
+@@ -441,8 +446,13 @@ uint32_t findMemoryTypeIndex(
+             (memoryProperties & requestedProperties) == requestedProperties) {
+ 
+             // if just device-local memory is requested, make sure this is the invisible heap to prevent over-subscribing the local heap
+-            if (requestedProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && (memoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++            if (requestedProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && (memoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++                if (hostVisibleLocal == UINT32_MAX) {
++                    hostVisibleLocal = i;
++                    hostVisibleLocalProperties = memoryProperties;
++                }
+                 continue;
++            }
+ 
+             bestCandidate = i;
+             outProperties = memoryProperties;
+@@ -453,6 +463,10 @@ uint32_t findMemoryTypeIndex(
+         }
+     }
+ 
++    if (bestCandidate == UINT32_MAX && hostVisibleLocal != UINT32_MAX) {
++        outProperties = hostVisibleLocalProperties;
++        return hostVisibleLocal;
++    }
+     return bestCandidate;
+ }
+ 

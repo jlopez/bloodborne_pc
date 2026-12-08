@@ -6,6 +6,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
 #else
 #include <cstdio>
 #include <unistd.h>
@@ -23,6 +25,16 @@ Usage Get() {
                                 sizeof(counters))) {
         usage.private_bytes = counters.PrivateUsage;
         usage.working_set = counters.WorkingSetSize;
+    }
+#elif defined(__APPLE__)
+    // bbport(mac): no /proc; the task's physical footprint (what Activity Monitor shows as its
+    // memory) and resident size.
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) ==
+        KERN_SUCCESS) {
+        usage.private_bytes = info.phys_footprint;
+        usage.working_set = info.resident_size;
     }
 #else
     if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {

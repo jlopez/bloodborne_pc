@@ -11,6 +11,7 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
@@ -138,6 +139,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
+    // bbport: names in command list captures.
+    draw_scheduler.capture_name = "draw";
+    present_scheduler.capture_name = "present";
+    flip_scheduler.capture_name = "flip";
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
 
@@ -406,7 +411,7 @@ Frame* Presenter::PrepareLastFrame() {
     }
 
     auto& scheduler = flip_scheduler;
-    scheduler.EndRendering();
+    scheduler.EndRendering("presenter (host work)");
     const auto cmdbuf = scheduler.CommandBuffer();
 
     const auto frame_subresources = vk::ImageSubresourceRange{
@@ -494,6 +499,7 @@ static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandB
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    const CmdCapture::Scope capture_scope{"present: the flipped buffer is taken (PrepareFrame)"};
     // bbport: BB_FRAME_DUMP_TRIGGER=<file>: when the file exists it is removed and this frame's
     // guest display buffer and presented image are written to BB_DUMP_DIR (default out/dump)
     // as raw 32-bit pixels (menus and movies included; the upscaler dumps scene frames only).
@@ -508,6 +514,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
         image_id = texture_cache.FindImage(desc);
         texture_cache.UpdateImage(image_id);
+    }
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::Present(cpu_address, attribute.attrib.width, attribute.attrib.height,
+                            upscaled);
     }
 
     Frame* frame = GetRenderFrame();
@@ -531,7 +541,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         .subresourceRange{frame_subresources},
     };
 
-    draw_scheduler.EndRendering();
+    draw_scheduler.EndRendering("present: copy of the frame for presentation");
     auto cmdbuf = draw_scheduler.CommandBuffer();
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
@@ -684,7 +694,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->ready_semaphore = detached.semaphore ? detached.semaphore : draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = detached.semaphore ? detached.tick : draw_ready_tick;
     SubmitInfo info{};
-    draw_scheduler.Flush(info);
+    {
+        const CmdCapture::Scope submit_scope{"end of frame: submit for presentation"};
+        draw_scheduler.Flush(info);
+    }
 
     // bbport: the GPU command thread runs at most BB_FRAMES_AHEAD (default 1) guest frames
     // ahead of the GPU: it waits here for the frame that many flips back. When the GPU is the
@@ -701,6 +714,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             const u64 tick = recent_frame_ticks.front();
             recent_frame_ticks.pop_front();
             if (recent_frame_ticks.size() == frames_ahead) {
+                const CmdCapture::Scope wait_scope{"frame pacing: wait for an older frame "
+                                                   "(BB_FRAMES_AHEAD)"};
                 draw_scheduler.Wait(tick);
             }
         }
@@ -715,7 +730,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     frame->detached_output = false;
 
     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
-    scheduler.EndRendering();
+    scheduler.EndRendering("presenter (host work)");
 
     const auto cmdbuf = scheduler.CommandBuffer();
 

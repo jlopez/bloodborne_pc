@@ -9,6 +9,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 #include <vk_mem_alloc.h>
 
@@ -286,6 +287,7 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
         if (!scheduler.IsFree(watch.tick) && !allow_wait) {
             return false;
         }
+        const Vulkan::CmdCapture::Scope capture_scope{"stream buffer full: wait for the GPU"};
         scheduler.Wait(watch.tick);
         wait_bound = watch.upper_bound;
         ++wait_cursor;

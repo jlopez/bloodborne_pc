@@ -25,6 +25,7 @@
 #include "common/assert.h"
 #include "common/thread.h"
 #include "common/types.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 namespace Vulkan {
 
@@ -78,7 +79,10 @@ public:
 
     /// Stage A: hands the packet from Begin() to stage B.
     void Commit(u32 payload_size) {
-        reinterpret_cast<Header*>(ring.get() + head % Capacity)->payload = payload_size;
+        auto* header = reinterpret_cast<Header*>(ring.get() + head % Capacity);
+        header->payload = payload_size;
+        // bbport: the packet this entry came from, for the command list capture.
+        header->cause = CmdCapture::On() ? CmdCapture::cause : 0;
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;
@@ -143,6 +147,8 @@ private:
     struct Header {
         u32 size;    ///< bytes to the next packet (0: wrap to the ring start)
         u32 payload; ///< bytes written by the producer
+        u32 cause;   ///< bbport: command list capture id of the PM4 packet (0: none)
+        u32 unused;
     };
     static constexpr u64 Capacity = 16ull << 20;
 
@@ -199,6 +205,7 @@ private:
                 continue;
             }
             const u64 start = __rdtsc();
+            CmdCapture::cause = header->cause;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
             at += header->size;

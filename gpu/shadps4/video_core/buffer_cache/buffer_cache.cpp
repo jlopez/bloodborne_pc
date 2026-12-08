@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <vk_mem_alloc.h>
@@ -225,6 +226,8 @@ void BufferCache::InvalidateWriteFault(VAddr device_addr, u64 size, bool assume_
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
     const auto flush_request = [this, device_addr, size, is_write] {
+        const Vulkan::CmdCapture::Scope capture_scope{
+            "guest memory access to GPU-written data (fault): download"};
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -277,6 +280,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     for (auto& copy : copies) {
         copy.dstOffset += download.offset;
     }
+    const Vulkan::CmdCapture::Scope capture_scope{"buffer readback to guest memory"};
     runtime.CopyBuffer(arena, download.buffer, copies);
     scheduler.Finish();
 
@@ -306,9 +310,16 @@ struct BufferStats {
     u64 calls = 0;
 };
 /// 256 MiB regions; 1 MiB inside the hot 0x104xxxxxxx window (the engine's frame data).
+/// bbport(mac): that window is the runtime's guest range start (USER_MIN) + 1 GiB; the range
+/// starts at 0x7000000000 on macOS.
+#ifdef __APPLE__
+constexpr u64 HotWindow = 0x704;
+#else
+constexpr u64 HotWindow = 0x104;
+#endif
 BufferStats& Stats();
 void NoteHotUse(VAddr address, u32 size) {
-    if ((address >> 28) != 0x104) {
+    if ((address >> 28) != HotWindow) {
         return;
     }
     auto& st = Stats();
@@ -323,7 +334,7 @@ void NoteHotUse(VAddr address, u32 size) {
     }
 }
 u64 RegionKey(VAddr address) {
-    return (address >> 28) == 0x104 ? (address >> 20) | (1ull << 40) : address >> 28;
+    return (address >> 28) == HotWindow ? (address >> 20) | (1ull << 40) : address >> 28;
 }
 bool BufferStatsEnabled() {
     static const bool enabled = [] {
@@ -607,6 +618,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
 
     staging.Flush();
+    const Vulkan::CmdCapture::Scope capture_scope{"buffer page table update"};
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
 }
 
@@ -624,6 +636,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         [&] { src_buffer = UploadCopies(arena, copies, total_size_bytes); });
 
     if (src_buffer) {
+        const Vulkan::CmdCapture::Scope capture_scope{"buffer upload (guest memory changed)"};
         runtime.CopyBuffer(src_buffer, arena, copies);
     }
     if (is_texel_buffer && !is_written) {

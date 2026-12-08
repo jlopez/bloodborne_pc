@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <boost/asio/io_context.hpp>
 #include "common/polyfill_thread.h"
 #include "video_core/renderdoc.h"
@@ -235,7 +236,13 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
 }
 boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
     boost::icl::interval_set<VAddr> set;
+#ifdef __APPLE__
+    // bbport(mac): the runtime's guest range starts above the system's reserved range there
+    // (runtime_memory.c USER_MIN).
+    set += boost::icl::interval<VAddr>::right_open(0x70'0000'0000ULL, 0xfc'0000'0000ULL);
+#else
     set += boost::icl::interval<VAddr>::right_open(0x10'0000'0000ULL, 0xfc'0000'0000ULL);
+#endif
     return set;
 }
 } // namespace Core
@@ -261,7 +268,12 @@ s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
 
 namespace {
 // SDL video must be driven from one thread: the window lives on its own host thread.
+// bbport(mac): Cocoa windows and their events belong to the process's main thread, so there the
+// loader hands its main thread to bbgpu_main_thread_run and the window's work runs on it.
 std::thread g_window_thread;
+#ifdef __APPLE__
+std::function<void()> g_main_thread_job;
+#endif
 std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 bool g_window_ready;
@@ -330,7 +342,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     const bool known = output >= 0 && output < int(std::size(BbSettings::OutputWidths));
     const s32 width = known ? BbSettings::OutputWidths[output] : config->width;
     const s32 height = known ? BbSettings::OutputHeights[output] : config->height;
-    g_window_thread = std::thread([title, width, height] {
+    auto window_main = [title, width, height] {
         // (input measurement: see bbgpu_input_note_read)
         Common::SetCurrentThreadName("bb:window");
         auto* window = new Frontend::WindowSDL(width, height, title.c_str());
@@ -347,8 +359,17 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         }
         LOG_INFO(Frontend, "Window closed by user");
         EndProcessNow(0);
-    });
+    };
+#ifdef __APPLE__
+    {
+        std::scoped_lock lock{g_window_mutex};
+        g_main_thread_job = window_main;
+    }
+    g_window_cv.notify_all();
+#else
+    g_window_thread = std::thread(window_main);
     g_window_thread.detach();
+#endif
     {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });
@@ -358,6 +379,22 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
     return 0;
+}
+
+// bbport(mac): the loader's main thread (probe.c): waits for the window's work and runs it there.
+extern "C" void bbgpu_main_thread_run(void) {
+#ifdef __APPLE__
+    std::function<void()> job;
+    {
+        std::unique_lock lock{g_window_mutex};
+        g_window_cv.wait(lock, [] { return bool(g_main_thread_job); });
+        job = std::move(g_main_thread_job);
+    }
+    job(); // the window's event loop: ends the process when the window closes
+#endif
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
 }
 
 namespace Libraries::Kernel { void StartKernelService(); }

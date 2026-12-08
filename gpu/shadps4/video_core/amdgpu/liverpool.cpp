@@ -108,19 +108,22 @@ void Liverpool::ProcessCommands() {
         if (BbStats::enabled) {
             BbStats::gpu_commands.fetch_add(1, std::memory_order_relaxed);
         }
+        if (Vulkan::CmdCapture::On()) [[unlikely]] {
+            Vulkan::CmdCapture::Command();
+        }
         callback();
     }
 }
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__) // bbport(mac): no pthread_getcpuclockid
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         BbStats::gpu_thread_clock.store(static_cast<int>(clock));
     }
 #endif
     gpu_id = std::this_thread::get_id();
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__) // bbport(mac)
     gpu_tid = gettid();
 #endif
 
@@ -175,6 +178,10 @@ void Liverpool::Process(std::stop_token stoken) {
         if (submit_done) {
             VideoCore::EndCapture();
             if (rasterizer) {
+                // bbport: command list capture: no packet causes this flush.
+                Vulkan::CmdCapture::cause = 0;
+                const Vulkan::CmdCapture::Scope capture_scope{
+                    "end of the guest's submissions (sceGnmSubmitDone): flush"};
                 rasterizer->OnSubmit();
                 rasterizer->Flush();
             }
@@ -379,6 +386,7 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     });
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
         ASSERT(event_eos.size == 1);
+        const Vulkan::CmdCapture::Scope capture_scope{"GDS readback (EventWriteEos GdsStore)"};
         rasterizer.Finish();
         const u32 value = rasterizer.ReadDataFromGds(event_eos.gds_index);
         *event_eos.Address() = value;
@@ -429,8 +437,17 @@ bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
     return false;
 }
 
-Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
+                                           Vulkan::CmdCapture::SubmitTag tag, bool nested) {
     FIBER_ENTER(ccb_task_name);
+    // bbport: command list capture (vk_command_capture.h).
+    Vulkan::CmdCapture::Cursor capture{
+        .kind = nested ? Vulkan::CmdCapture::BufferKind::IbConst
+                       : Vulkan::CmdCapture::BufferKind::Ccb,
+        .data = ccb.data(),
+        .size_dw = static_cast<u32>(ccb.size()),
+        .tag = tag,
+    };
     // bbport: a garbage header ends the constant buffer like the draw engine's (see
     // ProcessGraphics). The draw engine stops waiting once this task is done, and it costs the
     // constants of one submission.
@@ -456,6 +473,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 
         const PM4ItOpcode opcode = header->type3.opcode;
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
+        u32 capture_packet = 0;
+        if (Vulkan::CmdCapture::On()) [[unlikely]] {
+            capture_packet = Vulkan::CmdCapture::Packet(
+                capture, ccb.data(),
+                std::min<u32>(header->type3.NumWords() + 1, static_cast<u32>(ccb.size())));
+        }
         switch (opcode) {
         case PM4ItOpcode::Nop: {
             // const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
@@ -496,7 +519,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         case PM4ItOpcode::IndirectBufferConst: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
             auto task =
-                ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
+                ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size},
+                                {.parent = capture_packet}, true);
             RESUME_CE(task);
 
             while (!task.handle.done()) {
@@ -759,10 +783,19 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            u64 seq,
-                                           std::shared_ptr<const BbCommandBufferCopy> command_copy) {
+                                           std::shared_ptr<const BbCommandBufferCopy> command_copy,
+                                           Vulkan::CmdCapture::SubmitTag tag) {
     // The coroutine parameter keeps the copied spans alive across every yield.
     (void)command_copy;
     FIBER_ENTER(dcb_task_name);
+    // bbport: command list capture (vk_command_capture.h).
+    Vulkan::CmdCapture::Cursor capture{
+        .kind = tag.parent ? Vulkan::CmdCapture::BufferKind::Ib
+                           : Vulkan::CmdCapture::BufferKind::Dcb,
+        .data = dcb.data(),
+        .size_dw = static_cast<u32>(dcb.size()),
+        .tag = tag,
+    };
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
@@ -783,7 +816,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
     if (!ccb.empty()) {
         // In case of CCB provided kick off CE asap to have the constant heap ready to use
-        ce_task = ProcessCeUpdate(ccb);
+        ce_task = ProcessCeUpdate(ccb, tag);
         RESUME_GFX(ce_task);
     }
 
@@ -841,6 +874,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
+            // bbport: command list capture: the packet becomes the cause of what follows.
+            u32 capture_packet = 0;
+            if (Vulkan::CmdCapture::On()) [[unlikely]] {
+                capture_packet = Vulkan::CmdCapture::Packet(
+                    capture, dcb.data(), std::min<u32>(count + 1, static_cast<u32>(dcb.size())));
+            }
             ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
@@ -868,6 +907,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                BbToggle::PipelinedMemoryWrites);
                     } else {
                         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    }
+                    // bbport: a command list capture starts and ends at flip packets.
+                    if (rasterizer && Vulkan::CmdCapture::Pending()) [[unlikely]] {
+                        Vulkan::CmdCapture::OnFlipPacket(
+                            [](void* r) { static_cast<Vulkan::Rasterizer*>(r)->DrainDrawPipe(); },
+                            rasterizer);
                     }
                     break;
                 }
@@ -1356,7 +1401,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
                 auto task = ProcessGraphics(
-                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
+                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {}, NoSeq,
+                    {}, {.parent = capture_packet});
                 // Tasks start suspended: the nested body (and its scan) runs on this resume.
                 g_dcb_depth = dcb_depth + 1;
                 RESUME_GFX(task);
@@ -1476,7 +1522,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
     if (seq != NoSeq && BbStats::enabled) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
-#ifndef _WIN32 // bbport: per-thread rusage statistics are Linux-only
+#if !defined(_WIN32) && !defined(__APPLE__) // bbport: per-thread rusage statistics are Linux-only (bbport(mac): no RUSAGE_THREAD)
         if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
             BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
                                        std::memory_order_relaxed);
@@ -1493,9 +1539,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 }
 
 template <bool is_indirect>
-Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
+                                          Vulkan::CmdCapture::SubmitTag tag) {
     FIBER_ENTER(acb_task_name[vqid]);
     auto& queue = asc_queues[{vqid}];
+    // bbport: command list capture (vk_command_capture.h).
+    Vulkan::CmdCapture::Cursor capture{
+        .kind = is_indirect ? Vulkan::CmdCapture::BufferKind::AcbIb
+                            : Vulkan::CmdCapture::BufferKind::Acb,
+        .data = acb.data(),
+        .size_dw = static_cast<u32>(acb.size()),
+        .tag = tag,
+        .queue = static_cast<s32>(vqid + 1),
+    };
 
     struct IndirectPatch {
         const PM4Header* header;
@@ -1551,6 +1607,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
+        u32 capture_packet = 0;
+        if (Vulkan::CmdCapture::On()) [[unlikely]] {
+            capture_packet = Vulkan::CmdCapture::Packet(
+                capture, reinterpret_cast<const u32*>(header), header->type3.NumWords() + 1);
+        }
 
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
@@ -1561,7 +1622,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
             auto task = ProcessCompute<true>(
-                {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
+                {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid,
+                {.parent = capture_packet});
             RESUME_ASC(task, vqid);
 
             while (!task.handle.done()) {
@@ -1780,6 +1842,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
+    // bbport: the guest addresses, before the commands are replaced by a copy below.
+    const auto capture_tag = Vulkan::CmdCapture::NextTag(dcb.data(), ccb.data());
 
     // The copy for the draw preparation workers is made before taking the queue lock, which
     // the GPU thread needs to pick up work.
@@ -1818,7 +1882,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         if (command_copy) {
             command_copy->queued_ahead = static_cast<u32>(queue.submits.size());
         }
-        auto task = ProcessGraphics(dcb, ccb, seq, std::move(command_copy));
+        auto task = ProcessGraphics(dcb, ccb, seq, std::move(command_copy), capture_tag);
         queue.submits.emplace(task.handle);
     }
 
@@ -1833,7 +1897,8 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     auto& queue = mapped_queues[gnm_vqid];
 
     const auto vqid = gnm_vqid - 1;
-    const auto& task = ProcessCompute(acb, vqid);
+    Vulkan::CmdCapture::BeginGuestCall(Vulkan::CmdCapture::Call::DingDong);
+    const auto& task = ProcessCompute(acb, vqid, Vulkan::CmdCapture::NextTag(acb.data(), nullptr));
     {
         std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);

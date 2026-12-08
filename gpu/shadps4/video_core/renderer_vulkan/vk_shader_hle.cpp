@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/host_shaders/buffer_multi_copy_comp.h"
 #include "bbport_copy_shader.h"
@@ -69,14 +70,10 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
             .bindingCount = static_cast<u32>(bindings.size()),
             .pBindings = bindings.data(),
         }));
-        const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                          .offset = 0,
-                                          .size = sizeof(u32)};
+        // bbport: no push constants (buffer_multi_copy.comp): one workgroup per region.
         p.layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount = 1,
             .pSetLayouts = &*p.set_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &range,
         }));
         const auto module = CompileSPV(BUFFER_MULTI_COPY_COMP, device);
         p.pipeline = Check(device.createComputePipelineUnique(
@@ -106,16 +103,11 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     if (auto* profiler = GpuProfiler::Get()) {
         profiler->Mark(0xC0B1ull, [] { return std::string{"copy shader HLE: barrier + dispatch"}; });
     }
-    scheduler.EndRendering();
     const u64 src_size = src_max - src_min, dst_size = dst_max - dst_min;
-    if (runtime.IsBufferAccessed(src, src_min, src_size) ||
-        runtime.IsBufferAccessed(dst, dst_min, dst_size, true)) {
-        runtime.FlushBarriers();
-    }
     const u32 count = static_cast<u32>(copies.size());
-    scheduler.Record([src = src->Handle(), dst = dst->Handle(), table = stream.Handle(), src_min,
-                      src_size, dst_min, dst_size, table_offset, table_size,
-                      count](vk::CommandBuffer cmdbuf) {
+    const auto dispatch = [src = src->Handle(), dst = dst->Handle(), table = stream.Handle(),
+                           src_min, src_size, dst_min, dst_size, table_offset, table_size,
+                           count](vk::CommandBuffer cmdbuf) {
         const std::array<vk::DescriptorBufferInfo, 3> infos{{
             {src, src_min, src_size},
             {dst, dst_min, dst_size},
@@ -130,10 +122,44 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipe.pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipe.layout, 0, writes);
-        cmdbuf.pushConstants(*pipe.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(count),
-                             &count);
         cmdbuf.dispatch(count, 1, 1);
-    });
+    };
+    // bbport: HoistPassTransfers. Ahead of the open render pass when its draws use neither
+    // range (Runtime::HoistableBeforePass), between full barriers, instead of ending it.
+    if (Scheduler::HoistLevel() >= 2 &&
+        runtime.HoistableBeforePass(src, src_min, src_max, dst, dst_min, dst_max)) {
+        scheduler.RecordBeforePass([dispatch](vk::CommandBuffer cmdbuf) {
+            const vk::MemoryBarrier2 before = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+            dispatch(cmdbuf);
+            const vk::MemoryBarrier2 after = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+        });
+        if (CmdCapture::On()) [[unlikely]] {
+            const CmdCapture::Scope capture_scope{"hoisted ahead of the open render pass (bbport)"};
+            CmdCapture::Copy("multi-copy dispatch", {src, src_min}, {dst, dst_min}, dst_size,
+                             count);
+        }
+        return true;
+    }
+    scheduler.EndRendering("guest copy shader: host multi-copy dispatch (vk_shader_hle)");
+    if (runtime.IsBufferAccessed(src, src_min, src_size) ||
+        runtime.IsBufferAccessed(dst, dst_min, dst_size, true)) {
+        runtime.FlushBarriers();
+    }
+    scheduler.Record(dispatch);
     runtime.AccessBuffer(src, src_min, src_size, vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderRead);
     runtime.AccessBuffer(dst, dst_min, dst_size, vk::PipelineStageFlagBits2::eComputeShader,
@@ -327,8 +353,12 @@ bool IsShaderHLE(u64 pgm_hash) {
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     switch (info.pgm_hash) {
-    case COPY_SHADER_HASH:
+    case COPY_SHADER_HASH: {
+        // bbport: command list capture: the transfers recorded for it.
+        const CmdCapture::Scope capture_scope{
+            "guest copy shader run as host copies (vk_shader_hle)"};
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
+    }
     default:
         return false;
     }

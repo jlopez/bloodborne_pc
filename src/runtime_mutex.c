@@ -10,6 +10,46 @@
 typedef struct { int type; } GuestAttr;
 typedef struct { pthread_mutex_t native; } GuestMutex;
 static size_t created, locks, unlocks;
+/* BB_MUTEX_TRACE=1 (diagnostics): every EINVAL these functions return, with the guest handle
+ * slot and its value (2: destroyed), the host error and the return addresses above it (guest
+ * code is at 0x8........); =2 also every destroy, or with BB_MUTEX_TRACE_CALLER=lo-hi (hex) only
+ * those with a return address in [lo,hi). Only error and destroy paths read them. */
+static int trace_level(void) {
+    static int level = -1;
+    if (level < 0) { const char *v = getenv("BB_MUTEX_TRACE"); level = v ? atoi(v) : 0; }
+    return level;
+}
+static void trace(const char *fn, const void *slot, int host) {
+    uintptr_t value = slot ? *(const uintptr_t *)slot : 0;
+    fprintf(stderr, "MUTEX-TRACE %s slot=%p value=%#lx host=%d ret:", fn, slot, (unsigned long)value, host);
+    uintptr_t *fp = __builtin_frame_address(0);
+    for (int i = 0; i < 7 && fp; ++i) {
+        fprintf(stderr, " %#lx", (unsigned long)fp[1]);
+        if ((uintptr_t *)fp[0] <= fp) break;
+        fp = (uintptr_t *)fp[0];
+    }
+    fputc('\n', stderr);
+}
+static int caller_wanted(void) {
+    static int parsed;
+    static unsigned long long lo, hi;
+    if (!parsed) {
+        const char *v = getenv("BB_MUTEX_TRACE_CALLER");
+        if (!v || sscanf(v, "%llx-%llx", &lo, &hi) != 2) lo = 0, hi = ~0ull;
+        parsed = 1;
+    }
+    uintptr_t *fp = __builtin_frame_address(0);
+    for (int i = 0; i < 7 && fp; ++i) {
+        if (fp[1] >= lo && fp[1] < hi) return 1;
+        if ((uintptr_t *)fp[0] <= fp) break;
+        fp = (uintptr_t *)fp[0];
+    }
+    return 0;
+}
+static int32_t traced(const char *fn, const void *slot, int host, int32_t result) {
+    if (((uint32_t)result & 0xffff) == 22 && trace_level()) trace(fn, slot, host);
+    return result;
+}
 static int32_t orbis_error(int e) {
     if (!e) return 0;
     unsigned code;
@@ -26,7 +66,7 @@ static int32_t orbis_error(int e) {
 }
 static ABI int32_t attr_init(GuestAttr **out) {
     if (!out) return orbis_error(EINVAL);
-    GuestAttr *attr = malloc(sizeof(*attr));
+    GuestAttr *attr = runtime_guest_calloc(1, sizeof(*attr));
     if (!attr) return orbis_error(ENOMEM);
     attr->type = 1; *out = attr; return 0;
 }
@@ -41,23 +81,23 @@ static ABI int32_t attr_protocol(GuestAttr **attr, int protocol) {
 }
 static ABI int32_t attr_destroy(GuestAttr **attr) {
     if (!attr || !*attr) return orbis_error(EINVAL);
-    free(*attr); *attr = NULL; return 0;
+    runtime_guest_free(*attr); *attr = NULL; return 0;
 }
 static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
     (void)name;
-    if (!out || (attr && !*attr)) return orbis_error(EINVAL);
+    if (!out || (attr && !*attr)) return traced("mutex_init(attr)",attr,0,orbis_error(EINVAL));
     int type = attr ? (*attr)->type : 1;
-    if (type < 1 || type > 4) return orbis_error(EINVAL);
-    GuestMutex *mutex = malloc(sizeof(*mutex));
+    if (type < 1 || type > 4) return traced("mutex_init(type)",attr,type,orbis_error(EINVAL));
+    GuestMutex *mutex = runtime_guest_calloc(1, sizeof(*mutex));
     if (!mutex) return orbis_error(ENOMEM);
     pthread_mutexattr_t native_attr;
     int e = pthread_mutexattr_init(&native_attr);
-    if (e) { free(mutex); return orbis_error(e); }
+    if (e) { runtime_guest_free(mutex); return orbis_error(e); }
     int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
     e = pthread_mutexattr_settype(&native_attr, native_type);
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
-    if (e) { free(mutex); return orbis_error(e); }
+    if (e) { runtime_guest_free(mutex); return traced("mutex_init",out,e,orbis_error(e)); }
     *out = mutex; ++created; return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
@@ -65,7 +105,7 @@ static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 static int32_t ensure_mutex(GuestMutex **mutex) {
     if (!mutex) return orbis_error(EINVAL);
     uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
-    if (value == 2) return orbis_error(EINVAL);
+    if (value == 2) return traced("ensure_mutex(destroyed)",mutex,0,orbis_error(EINVAL));
     if (value >= 2) return 0;
     pthread_mutex_lock(&static_init);
     int32_t e = 0;
@@ -80,29 +120,34 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
-    e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
+    int host = pthread_mutex_lock(&(*mutex)->native);
+    e = traced("mutex_lock",mutex,host,orbis_error(host));
     if (!e) RUNTIME_COUNT(locks);
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
-    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
+    int host = pthread_mutex_trylock(&(*mutex)->native);
+    e = traced("mutex_trylock",mutex,host,orbis_error(host));
     if (!e) RUNTIME_COUNT(locks);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
+    if (!mutex || (uintptr_t)*mutex == 2) return traced("mutex_unlock(destroyed)",mutex,0,orbis_error(EINVAL));
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
-    int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
+    int host = pthread_mutex_unlock(&(*mutex)->native);
+    int32_t e = traced("mutex_unlock",mutex,host,orbis_error(host));
     if (!e) RUNTIME_COUNT(unlocks);
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
+    if (!mutex || (uintptr_t)*mutex == 2) return traced("mutex_destroy(destroyed)",mutex,0,orbis_error(EINVAL));
     if ((uintptr_t)*mutex < 2) return 0;
     int e = pthread_mutex_destroy(&(*mutex)->native);
-    if (!e) { free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
+    if (trace_level() >= 2 && caller_wanted()) trace("mutex_destroy", mutex, e);
+    else traced("mutex_destroy", mutex, e, orbis_error(e));
+    if (!e) { runtime_guest_free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
     return orbis_error(e);
 }
 static int deadline_after(struct timespec *end, uint64_t usec) {
@@ -118,7 +163,8 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     if (e) return e;
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
-    e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
+    int host = pthread_mutex_timedlock(&(*mutex)->native, &end);
+    e = traced("mutex_timedlock",mutex,host,timed_error(host));
     if (!e) RUNTIME_COUNT(locks);
     return e;
 }
@@ -129,10 +175,10 @@ static size_t conds, waits, wakeups;
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
-    GuestCond *c = malloc(sizeof(*c));
+    GuestCond *c = runtime_guest_calloc(1, sizeof(*c));
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
-    if (e) { free(c); return orbis_error(e); }
+    if (e) { runtime_guest_free(c); return orbis_error(e); }
     *out = c; ++conds; return 0;
 }
 static int32_t ensure_cond(GuestCond **cond) {
@@ -152,22 +198,25 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
     if ((uintptr_t)*cond < 2) return 0;
     int e = pthread_cond_destroy(&(*cond)->native);
-    if (!e) { free(*cond); *cond = NULL; }
+    traced("cond_destroy",cond,e,orbis_error(e));
+    if (!e) { runtime_guest_free(*cond); *cond = NULL; }
     return orbis_error(e);
 }
 static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
+    if (!mutex || (uintptr_t)*mutex < 3) return traced("cond_wait(mutex)",mutex,0,orbis_error(EINVAL));
     RUNTIME_COUNT(waits);
-    return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
+    int host = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+    return traced("cond_wait",mutex,host,orbis_error(host));
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
+    if (!mutex || (uintptr_t)*mutex < 3 || !end) return traced("cond_timedwait(mutex)",mutex,0,orbis_error(EINVAL));
     RUNTIME_COUNT(waits);
-    return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
+    int host = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+    return traced("cond_timedwait",mutex,host,timed_error(host));
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
     struct timespec end;

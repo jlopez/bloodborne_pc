@@ -24,6 +24,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/regs.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 namespace Vulkan {
 class Rasterizer;
@@ -176,7 +177,7 @@ public:
         return gpu_id;
     }
 
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__) // bbport(mac): gettid in bb_mac_compat.h
     u32 GetGpuCommandProcessorThreadId() {
         return gpu_tid;
     }
@@ -215,11 +216,15 @@ private:
         Handle handle;
     };
 
+    /// bbport: `tag` locates the buffers in guest memory for command list captures.
     Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 seq = NoSeq,
-                         std::shared_ptr<const BbCommandBufferCopy> command_copy = {});
-    Task ProcessCeUpdate(std::span<const u32> ccb);
+                         std::shared_ptr<const BbCommandBufferCopy> command_copy = {},
+                         Vulkan::CmdCapture::SubmitTag tag = {});
+    Task ProcessCeUpdate(std::span<const u32> ccb, Vulkan::CmdCapture::SubmitTag tag = {},
+                         bool nested = false);
     template <bool is_indirect = false>
-    Task ProcessCompute(std::span<const u32> acb, u32 vqid);
+    Task ProcessCompute(std::span<const u32> acb, u32 vqid,
+                        Vulkan::CmdCapture::SubmitTag tag = {});
 
     void ProcessCommands();
     void Process(std::stop_token stoken);
@@ -270,7 +275,7 @@ private:
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};
     std::thread::id gpu_id;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__) // bbport(mac)
     u32 gpu_tid{};
 #endif
     s32 curr_qid{-1};

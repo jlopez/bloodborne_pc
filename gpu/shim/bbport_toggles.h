@@ -74,6 +74,11 @@ enum : std::uint64_t {
     // Game memory backing the GPU has not used for a while is released when VRAM runs short
     // (BufferCache::RunArenaCollector); set: it is kept for good, as before.
     ArenaRelease = 1ull << 60,
+    // Buffer copies and uploads that the open render pass does not depend on are recorded
+    // ahead of its begin instead of ending it (Scheduler::RecordBeforePass).
+    HoistPassTransfers = 1ull << 61, // default on macOS; BB_HOIST_PASS_TRANSFERS=0/1/2
+    // Set: the copy shader's multi-copy dispatches are not hoisted (BB_HOIST_PASS_TRANSFERS=1).
+    HoistPassDispatches = 1ull << 62,
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
 inline bool Disabled(std::uint64_t bit) {

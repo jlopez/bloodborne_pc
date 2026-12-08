@@ -27,6 +27,10 @@ void bbgpu_hang_set_image(unsigned char *image, uint64_t size);
 void bbgpu_frame_rate_patch(unsigned char *image, uint64_t size);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int bbgpu_init(const BbGpuConfig *config);
+/* macOS: Cocoa windows belong to the process's main thread. The loader runs everything else on
+ * another thread and gives the main thread to this call, which runs the window (created by
+ * bbgpu_init) and its event loop there. Never returns; other systems never call it. */
+void bbgpu_main_thread_run(void);
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
 uintptr_t bbgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */

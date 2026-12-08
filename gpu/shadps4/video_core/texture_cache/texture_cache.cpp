@@ -30,6 +30,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/texture_cache/tile_manager.h"
 #include <vk_mem_alloc.h>
 
@@ -192,6 +193,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     };
     runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
     if (sync) {
+        const Vulkan::CmdCapture::Scope capture_scope{"image readback to guest memory"};
         scheduler.Finish();
         download.Invalidate();
         Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
@@ -1042,7 +1044,9 @@ void TextureCache::RefreshImage(Image& image) {
     // The whole guest size goes through the buffer cache below, whichever mips are copied.
     NoteRefresh(image, dirty_why, image.info.guest_size);
 
-    scheduler.EndRendering();
+    // bbport: command list capture: the transfers below are this texture's upload.
+    const Vulkan::CmdCapture::Scope capture_scope{"texture upload (guest memory changed)"};
+    scheduler.EndRendering("texture upload (guest memory changed)");
 
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
@@ -1665,6 +1669,7 @@ u64 TextureCache::ReclaimMemoryFor(VAddr addr, size_t size, u64 bytes) {
     if (victims.empty()) {
         return 0;
     }
+    const Vulkan::CmdCapture::Scope capture_scope{"texture memory reclaim"};
     scheduler.WaitSubmitted();
     for (const ImageId image_id : victims) {
         UntrackImage(image_id);

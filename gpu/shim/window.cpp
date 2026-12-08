@@ -1,4 +1,4 @@
-// bbport: SDL3 window for the Vulkan swapchain (X11 or Wayland).
+// bbport: SDL3 window for the Vulkan swapchain (X11, Wayland, Windows; macOS: Metal layer).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +13,7 @@
 #include "bbport_overlay.h"
 #include "bbport_prompts.h"
 #include "bloodborne_cam.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 
 namespace Frontend {
 
@@ -34,6 +35,41 @@ static BbPrompts::Device PadDevice(SDL_JoystickID id) {
 }
 
 namespace {
+/// bbport: BB_DISPLAY picks the display the window opens on: an index into SDL_GetDisplays()
+/// (0 = the first) or a case-insensitive part of the display's name ("lg", "built-in").
+/// 0 (SDL's primary display) when unset or when nothing matches.
+SDL_DisplayID ChosenDisplay() {
+    const char* want = std::getenv("BB_DISPLAY");
+    if (!want || !*want) {
+        return 0;
+    }
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    SDL_DisplayID chosen = 0;
+    char* end = nullptr;
+    const long index = std::strtol(want, &end, 10);
+    if (end && !*end && index >= 0 && index < count) {
+        chosen = displays[index];
+    }
+    for (int i = 0; !chosen && i < count; ++i) {
+        const char* name = SDL_GetDisplayName(displays[i]);
+        if (name && SDL_strcasestr(name, want)) {
+            chosen = displays[i];
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(displays[i]);
+        std::printf("Display %d: %s, %dx%d @ %.0f Hz%s\n", i, SDL_GetDisplayName(displays[i]),
+                    mode ? mode->w : 0, mode ? mode->h : 0, mode ? double(mode->refresh_rate) : 0.0,
+                    displays[i] == chosen ? " (BB_DISPLAY)" : "");
+    }
+    if (!chosen) {
+        std::printf("Display: BB_DISPLAY=%s matches none, the primary display is used\n", want);
+    }
+    SDL_free(displays);
+    return chosen;
+}
+
 // MOU-007: each wheel step keeps its direction's bit set for 33 ms (shadPS4's pulse length,
 // ported so a config's mouse_movement_params tuning carries over); consecutive steps extend
 // it rather than stacking. One expiry timestamp per direction, window-thread only.
@@ -58,8 +94,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     const bool full = exclusive || (mode ? !std::strcmp(mode, "borderless") : fullscreen && fullscreen[0] == '1');
     // A window larger than the screen's free area (taskbar excluded) is made smaller, keeping
     // its aspect: the title bar stays reachable.
+    const SDL_DisplayID display = ChosenDisplay();
     SDL_Rect usable{};
-    if (!full && width_ > 0 && height_ > 0 && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) &&
+    if (!full && width_ > 0 && height_ > 0 &&
+        SDL_GetDisplayUsableBounds(display ? display : SDL_GetPrimaryDisplay(), &usable) &&
         usable.w > 0 && usable.h > 0) {
         const double fit = std::min({1.0, double(usable.w) / width_, double(usable.h - 40) / height_});
         width_ = std::max(640, int(width_ * fit));
@@ -67,12 +105,19 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     }
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED);
+    const int centered = display ? int(SDL_WINDOWPOS_CENTERED_DISPLAY(display)) : int(SDL_WINDOWPOS_CENTERED);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, centered);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, centered);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width_);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height_);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+#ifdef __APPLE__
+    // bbport(mac): the Vulkan surface is made from the window's CAMetalLayer (below); a Vulkan
+    // window would make SDL load a Vulkan library of its own.
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_METAL_BOOLEAN, true);
+#else
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
+#endif
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, full);
     base_title = title;
     window = SDL_CreateWindowWithProperties(props);
@@ -96,6 +141,15 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
         window_info.type = WindowSystemType::Windows;
         window_info.render_surface = SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
         on_hdr_display = SDL_GetBooleanProperty(wp, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    } else
+#endif
+#ifdef __APPLE__
+    // bbport(mac): a Metal view over the window, its layer for VK_EXT_metal_surface (as
+    // upstream shadPS4's sdl_window.cpp). On the main thread, where the window was created.
+    if (driver && !std::strcmp(driver, "cocoa")) {
+        window_info.type = WindowSystemType::Metal;
+        window_info.render_surface = SDL_Metal_GetLayer(SDL_Metal_CreateView(window));
+        ASSERT_MSG(window_info.render_surface, "No Metal layer: {}", SDL_GetError());
     } else
 #endif
     if (driver && !std::strcmp(driver, "x11")) {
@@ -276,6 +330,22 @@ bool WindowSDL::PollEvents() {
             }
             if (scancode == reload_scancode.load(std::memory_order_relaxed)) {
                 reload_requested.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            // bbport: BB_CAPTURE_KEY (default F9, "none": off) captures the next frame's
+            // command lists (vk_command_capture.h). F9 is never a game binding (reserved by
+            // runtime_input_config.c); BB_PAD_RECORD uses it too, so the two share the key.
+            static const SDL_Scancode capture_scancode = [] {
+                const char* name = std::getenv("BB_CAPTURE_KEY");
+                if (name && (std::strcmp(name, "none") == 0 || std::strcmp(name, "off") == 0)) {
+                    return SDL_SCANCODE_UNKNOWN;
+                }
+                const SDL_Scancode found = SDL_GetScancodeFromName(name && name[0] ? name : "F9");
+                return found != SDL_SCANCODE_UNKNOWN ? found : SDL_SCANCODE_F9;
+            }();
+            if (capture_scancode != SDL_SCANCODE_UNKNOWN &&
+                event.key.scancode == capture_scancode) {
+                Vulkan::CmdCapture::Arm("key (BB_CAPTURE_KEY)");
                 continue;
             }
         }

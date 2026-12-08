@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <condition_variable>
 #include <deque>
@@ -668,6 +669,9 @@ private:
 
 class Scheduler {
 public:
+    /// bbport: this scheduler's name in command list captures ("draw", "present", "flip").
+    const char* capture_name = "other";
+
     /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
     explicit Scheduler(const Instance& instance, bool threaded_recording = false,
                        vk::Queue execution_queue = {});
@@ -708,8 +712,9 @@ public:
     /// Starts a new rendering scope with provided state.
     void BeginRendering(const RenderState& new_state);
 
-    /// Ends current rendering scope.
-    void EndRendering();
+    /// Ends current rendering scope. bbport: `reason` names why for the command list capture
+    /// (vk_command_capture.h); a string literal.
+    void EndRendering(const char* reason = nullptr);
 
     /// Sets a function to be called on every scheduler submission.
     void SetSubmitCallback(SubmitFunc&& on_submit) {
@@ -769,7 +774,59 @@ public:
     /// fault handled inline on this thread) used to find it null between the two steps.
     void RetireChunk() {
         auto next = AcquireChunk();
-        full_chunks.push_back(std::exchange(record_chunk, std::move(next)));
+        // bbport: the chunks of a held render pass wait for its end (RecordBeforePass).
+        auto& chunks = pass_held ? held_chunks : full_chunks;
+        chunks.push_back(std::exchange(record_chunk, std::move(next)));
+        if (held_chunks.size() >= 4) {
+            ReleaseHeldPass(); // a long pass: the recording thread would wait too long
+        }
+    }
+
+    /// bbport: whether RecordBeforePass() can place commands before the open render pass.
+    /// While a render pass is open its commands are held back from the recording thread
+    /// (HoistPassTransfers), so a transfer that the pass's commands do not depend on can be
+    /// recorded ahead of its begin instead of ending it: each render pass is a separate GPU
+    /// kick on Apple GPUs (KosmicKrisp), ~30 us of idle GPU each plus the attachments' reload.
+    /// bbport: counts the render passes begun (the open one's number while rendering).
+    [[nodiscard]] u64 PassSerial() const noexcept {
+        return pass_serial;
+    }
+
+    [[nodiscard]] bool CanRecordBeforePass() const noexcept {
+        return pass_held && is_rendering && HoistPassTransfers();
+    }
+
+    /// bbport: HoistPassTransfers for buffer copies (level 1) and for the copy shader's
+    /// multi-copy dispatches (level 2). BB_HOIST_PASS_TRANSFERS=0, 1 or 2 picks it; at run time
+    /// toggle bit 61 turns it off and bit 62 (HoistPassDispatches) the dispatches only. Valid
+    /// Vulkan anywhere, but a gain where each render pass costs a GPU kick and an attachment
+    /// load/store (tile-based GPUs): level 2 by default on macOS (KosmicKrisp), validated there
+    /// (images, soak, captures); off elsewhere until measured on desktop GPUs.
+    static int HoistLevel() {
+        static const int level = [] {
+            const char* env = std::getenv("BB_HOIST_PASS_TRANSFERS");
+#ifdef __APPLE__
+            return env ? std::atoi(env) : 2;
+#else
+            return env ? std::atoi(env) : 0;
+#endif
+        }();
+        if (BbToggle::Disabled(BbToggle::HoistPassTransfers)) {
+            return 0;
+        }
+        return BbToggle::Disabled(BbToggle::HoistPassDispatches) ? std::min(level, 1) : level;
+    }
+    static bool HoistPassTransfers() {
+        return HoistLevel() >= 1;
+    }
+
+    /// Records `func` before the begin of the open render pass, after every command recorded
+    /// before that begin. Only when CanRecordBeforePass(); `func` must own its data (no
+    /// RecordData) and must not depend on or affect the pass's commands.
+    template <typename Func>
+    void RecordBeforePass(Func&& func) {
+        ASSERT(pass_held);
+        RecordLive(std::forward<Func>(func));
     }
 
     /// True when Record() defers commands (and RecordData() copies into chunks).
@@ -890,6 +947,28 @@ public:
 private:
     void AllocateWorkerCommandBuffers();
 
+    /// bbport: records `func` into the stream the recording thread may run now: behind the
+    /// held render pass's begin when one is held (live_chunk), else as Record().
+    template <typename Func>
+    void RecordLive(Func&& func) {
+        if (!pass_held) {
+            Record(std::forward<Func>(func));
+            return;
+        }
+        if (!live_chunk) {
+            live_chunk = AcquireChunk();
+        }
+        if (!live_chunk->Push(std::forward<Func>(func))) {
+            full_chunks.push_back(std::exchange(live_chunk, AcquireChunk()));
+            const bool pushed = live_chunk->Push(std::forward<Func>(func));
+            ASSERT(pushed);
+        }
+    }
+
+    /// bbport: hands the held render pass's commands to the recording stream, after the
+    /// commands recorded before its begin.
+    void ReleaseHeldPass();
+
     std::unique_ptr<RecordChunk> AcquireChunk();
 
     void RecorderThread(std::stop_token stoken);
@@ -935,6 +1014,13 @@ private:
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
+    /// bbport: the open render pass's commands (from its begin: held_chunks, then
+    /// record_chunk) are not handed to the recording thread until it ends, so that
+    /// RecordBeforePass() can record into live_chunk, which goes ahead of them.
+    bool pass_held = false;
+    u64 pass_serial = 0;
+    std::vector<std::unique_ptr<RecordChunk>> held_chunks;
+    std::unique_ptr<RecordChunk> live_chunk;
     /// bbport: small guest copies handed to the recording thread (RecordHostCopy), oldest
     /// first. Whichever thread claims one runs it: the recording thread when it reaches it, or
     /// the thread recording commands in WaitHostCopies(). An entry is dropped once the

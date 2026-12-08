@@ -15,6 +15,13 @@ if (MINGW)
     add_compile_options(
         "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/mingw_libcxx_compat.h\">")
 endif()
+# bbport(mac): x86-64 macOS under Rosetta 2 (build-mac.sh). Apple's libc++ needs the same
+# transitive-include fixes as MinGW's; shim/bb_mac_compat.h adds the Linux calls macOS lacks.
+if (APPLE)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/mingw_libcxx_compat.h\">"
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_mac_compat.h\">")
+endif()
 
 # bbport: link-time optimization (BB_LTO, default on) and profile-guided optimization
 # (BB_PGO: off, generate = instrumented build writing into BB_PGO_DIR, use = build with that
@@ -68,7 +75,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
-if (NOT WIN32)
+if (NOT WIN32 AND NOT APPLE)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
 endif()
 find_package(miniz QUIET)
@@ -188,7 +195,8 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavut
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # Windows: a DLL cannot leave the runtime_* symbols for bb-probe.exe to resolve, so the
 # library is static there and linked into the executable.
-if (WIN32)
+# bbport(mac): static as well; dyld would need -undefined dynamic_lookup for the same.
+if (WIN32 OR APPLE)
     set(BBGPU_KIND STATIC)
 else()
     set(BBGPU_KIND SHARED)
@@ -202,6 +210,16 @@ add_dependencies(bbgpu host_shaders)
 # bbport online: shadPS4 v.0.20.0's network, NP and shadNet sources (bbnet/vendor/shadps4,
 # 529ceb3, with bbnet/vendor-changes.diff), as Awaken (Awakenchan/BloodBorneButPc) put them together.
 # See bbnet/SHADNET-PORT.md.
+# bbport(mac): BB_NET=OFF (the default on macOS) leaves it out; bbnet/bbnet_stub.cpp stands in for
+# its entry points and the runtime's offline PSN functions answer the game (signed out).
+if (APPLE)
+    option(BB_NET "Online play (bbnet: protobuf, OpenSSL, miniupnpc)" OFF)
+else()
+    option(BB_NET "Online play (bbnet: protobuf, OpenSSL, miniupnpc)" ON)
+endif()
+if (NOT BB_NET)
+    target_sources(bbgpu PRIVATE bbnet/bbnet_stub.cpp)
+else()
 find_package(Protobuf CONFIG REQUIRED)
 set(BBNET_VENDOR "${CMAKE_CURRENT_SOURCE_DIR}/bbnet/vendor/shadps4")
 set(SHADNET_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/shadnet_proto_gen")
@@ -267,6 +285,7 @@ if (WIN32)
     target_link_libraries(bbnet PUBLIC ws2_32 iphlpapi bcrypt crypt32)
 endif()
 target_link_libraries(bbgpu PUBLIC bbnet)
+endif()
 # In-game settings menu: Dear ImGui (third_party/imgui, MIT) with its Vulkan backend, and an
 # embedded Cyrillic font (third_party/fonts).
 target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
@@ -281,7 +300,7 @@ target_include_directories(bbgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_pa
 target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against bb-probe.
-if (NOT WIN32)
+if (NOT WIN32 AND NOT APPLE)
     target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
 target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
@@ -309,6 +328,12 @@ if (WIN32)
     target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm d3d12 dxgi dxguid)
+elseif (APPLE)
+    # bbport(mac): the static SDL3 and FFmpeg need their private dependencies (frameworks).
+    target_include_directories(bbgpu PRIVATE third_party/xbyak)
+    # pkg-config splits "-framework X" in two; link options would de-duplicate the "-framework"s.
+    string(REPLACE "-framework;" "-Wl,-framework," bb_ffmpeg_ldflags "${FFMPEG_STATIC_LDFLAGS}")
+    target_link_options(bbgpu INTERFACE ${SDL3_STATIC_LDFLAGS} ${bb_ffmpeg_ldflags})
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()
@@ -386,6 +411,22 @@ if (WIN32)
     add_executable(bb-play WIN32 ../packaging/windows/play.c ../packaging/windows/play.rc)
     target_compile_options(bb-play PRIVATE -municode)
     target_link_options(bb-play PRIVATE -municode)
+endif()
+
+# bbport(mac): the loader linked with the static library, as on Windows. The Vulkan loader is
+# the one next to the executable (build-mac.sh links it there, @executable_path).
+if (APPLE)
+    file(GLOB BB_RUNTIME CONFIGURE_DEPENDS ../src/runtime*.c)
+    file(GLOB BB_ATRAC9 CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
+    add_library(atrac9 STATIC ${BB_ATRAC9})
+    target_compile_options(atrac9 PRIVATE -w)
+    set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION OFF)
+    add_executable(bb-probe ../src/probe.c ${BB_RUNTIME} ../src/compat_mac.c ../src/vulkan_smoke.c)
+    set_target_properties(bb-probe PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_compile_options(bb-probe PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
+    target_include_directories(bb-probe PRIVATE .. ../src)
+    target_link_libraries(bb-probe PRIVATE bbgpu atrac9 Vulkan::Vulkan -pthread)
+    set_target_properties(bb-probe PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "@executable_path")
 endif()
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.

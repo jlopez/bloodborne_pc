@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_checkpoints.h"
+#include "video_core/renderer_vulkan/vk_command_capture.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -135,26 +136,50 @@ bool IsKnownFormat(AmdGpu::DataFormat data_fmt, AmdGpu::NumberFormat num_fmt) {
 }
 } // namespace
 
+namespace {
+/// bbport: command list capture: a recorded draw with its pipeline key and shader hashes.
+void CaptureDraw(const Scheduler& scheduler, const GraphicsPipeline* pipeline,
+                 CmdCapture::DrawInfo info) {
+    info.pipeline = XXH3_64bits(&pipeline->GetGraphicsKey(), sizeof(GraphicsPipelineKey));
+    for (const auto* stage : pipeline->GetStages()) {
+        if (stage && u32(stage->sw_stage) < std::size(info.shaders)) {
+            info.shaders[u32(stage->sw_stage)] = stage->pgm_hash;
+        }
+    }
+    CmdCapture::Draw(scheduler, info);
+}
+
+void CaptureDropped(const char* why) {
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::Dropped(why);
+    }
+}
+} // namespace
+
 bool Rasterizer::FilterDraw() {
     const auto& regs = Regs();
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
         // Clears the render target if FCE is launched before any draws
+        CaptureDropped("fast clear elimination (no draw; may clear the target)");
         EliminateFastClear();
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
+        CaptureDropped("FMask decompression (skipped)");
         ScopedMarkerInsert("FmaskDecompress");
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
         LOG_TRACE(Render_Vulkan, "Resolve pass");
+        CaptureDropped("resolve (an image resolve/copy instead of the draw)");
         Resolve();
         return false;
     }
     if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
         LOG_TRACE(Render_Vulkan, "Primitive type 'None' skipped");
+        CaptureDropped("primitive type None (skipped)");
         ScopedMarkerInsert("PrimitiveTypeNone");
         return false;
     }
@@ -175,6 +200,7 @@ bool Rasterizer::FilterDraw() {
         // do a copy from one depth-stencil surface to another, without a pixel shader.
         // We need to detect this case and perform the copy, otherwise it will have no effect.
         LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
+        CaptureDropped("depth/stencil copy (an image copy instead of the draw)");
         DepthStencilCopy(depth_copy, stencil_copy);
         return false;
     }
@@ -962,6 +988,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                          prepared->reg_checksum == liverpool->gfx_reg_checksum);
     }
     if (!pipeline) {
+        CaptureDropped("no pipeline (not built yet, or the draw is unsupported)");
         return;
     }
     if (pipelined && FilterDrawPasses()) {
@@ -977,6 +1004,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+    runtime.MarkDrawAccesses(); // bbport: HoistPassTransfers
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
@@ -1002,6 +1030,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     PrepareRenderState(pipeline);
     if (SkipOutputlessDraw(pipeline)) {
+        CaptureDropped("draw without outputs (skipped, BB_SKIP_EMPTY_DRAWS)");
         bind_prepared = nullptr;
         ResetBindings(false);
         return;
@@ -1140,6 +1169,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         object_motion->BindParameters(pipeline->GetLayout());
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (scheduler.WillBeginRendering(state)) {
+        runtime.NotePassBegin(); // bbport: HoistPassTransfers
+    }
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -1164,6 +1196,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         Checkpoints::Finish(cmdbuf, checkpoint);
     });
+    if (CmdCapture::On()) [[unlikely]] {
+        CaptureDraw(scheduler, pipeline,
+                    {.kind = u8(is_indexed ? 1 : 0),
+                     .count = num_indices,
+                     .instances = num_instances,
+                     .first_vertex = first_vertex,
+                     .first_instance = first_instance});
+    }
     if (FrameCapture::Active()) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         FrameCapture::Draw(vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices, num_instances);
@@ -1206,6 +1246,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
+        CaptureDropped("no pipeline (not built yet, or the draw is unsupported)");
         return;
     }
     const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count};
@@ -1222,6 +1263,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+    runtime.MarkDrawAccesses(); // bbport: HoistPassTransfers
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
     const u32 max_count = indirect.max_count;
@@ -1231,6 +1273,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     motion_geometry = 0;
     PrepareRenderState(pipeline);
     if (SkipOutputlessDraw(pipeline)) {
+        CaptureDropped("draw without outputs (skipped, BB_SKIP_EMPTY_DRAWS)");
         ResetBindings(false);
         return;
     }
@@ -1282,6 +1325,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         object_motion->BindParameters(pipeline->GetLayout());
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (scheduler.WillBeginRendering(state)) {
+        runtime.NotePassBegin(); // bbport: HoistPassTransfers
+    }
     scheduler.BeginRendering(state);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
@@ -1312,6 +1358,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         }
         Checkpoints::Finish(cmdbuf, checkpoint);
     });
+    if (CmdCapture::On()) [[unlikely]] {
+        CaptureDraw(scheduler, pipeline,
+                    {.kind = u8(is_indexed ? 3 : 2),
+                     .count = max_count,
+                     .indirect = indirect.args,
+                     .indirect_count = count_address,
+                     .stride = stride});
+    }
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -1328,6 +1382,7 @@ void Rasterizer::DispatchDirect() {
     }
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        CaptureDropped("no compute pipeline (not built yet, or unsupported)");
         return;
     }
     if (pipelined) {
@@ -1359,6 +1414,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         upscaler->OnDispatch(cs.pgm_hash);
     }
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
+        CaptureDropped("dispatch replaced by a host implementation (vk_shader_hle)");
         return;
     }
 
@@ -1370,12 +1426,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         runtime.FlushBarriers();
     }
 
-    scheduler.EndRendering();
+    scheduler.EndRendering("compute dispatch");
     mark();
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::Dispatch({.pipeline = cs.pgm_hash, .shader = cs.pgm_hash,
+                              .groups = {dim_x, dim_y, dim_z}});
+    }
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
@@ -1401,6 +1461,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        CaptureDropped("no compute pipeline (not built yet, or unsupported)");
         return;
     }
     if (pipelined) {
@@ -1427,8 +1488,12 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         runtime.FlushBarriers();
     }
 
-    scheduler.EndRendering();
+    scheduler.EndRendering("compute dispatch (indirect)");
     pipeline->BindResources(set_writes, push_data);
+    if (CmdCapture::On()) [[unlikely]] {
+        const u64 cs_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
+        CmdCapture::Dispatch({.pipeline = cs_hash, .shader = cs_hash, .indirect = address});
+    }
 
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
@@ -1478,6 +1543,7 @@ void Rasterizer::MaybeSubmitEarly() {
     if (std::chrono::steady_clock::now() - last_submit < MinTime) {
         return;
     }
+    const CmdCapture::Scope capture_scope{"early submit (BB_EARLY_SUBMIT)"};
     Flush();
 }
 
@@ -1624,6 +1690,9 @@ void Rasterizer::JoinBindHelper(void* context) {
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
+        // The host did the copy or clear instead (the transfers it recorded are captured).
+        CaptureDropped("compute copy/clear done by the host instead (IsComputeImageCopy, "
+                       "IsComputeMetaClear, IsComputeImageClear)");
         return false;
     }
 
@@ -1746,6 +1815,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
 
     if (uses_dma) {
+        // bbport: HoistPassTransfers cannot know which memory such shaders reach.
+        runtime.NoteUnknownBufferAccess();
         buffer_cache.SynchronizeDmaBuffers();
         fault_process_pending = true;
     }
@@ -1835,6 +1906,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                   regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
     }
 
+    if (CmdCapture::On()) [[unlikely]] {
+        for (const auto& vb : guest_buffers) {
+            CmdCapture::BoundBuffer('v', vb.base_address, vb.GetSize(), vb.GetStride(), false);
+        }
+    }
     if (bindings.empty()) {
         // If there are no bindings, there is nothing further to do.
         return;
@@ -1971,6 +2047,9 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const u64 mapped_size =
         base_address != 0 ? memory->ClampRangeSize(index_address, requested_size) : 0;
     u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
+    if (CmdCapture::On()) [[unlikely]] {
+        CmdCapture::BoundBuffer('i', index_address, index_buffer_size, index_size, false);
+    }
     vk::Buffer index_buffer{};
     u64 buffer_offset{};
     if (index_buffer_size != 0) {
@@ -2175,6 +2254,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
         if (ring) {
             // Copied by the GPU command thread into the constant ring (read-only).
+            if (CmdCapture::On()) [[unlikely]] {
+                CmdCapture::BoundBuffer(desc.IsSpecial() ? 'u' : 'c', ring->address, ring->size,
+                                        0, false);
+            }
             if (!desc.IsSpecial()) {
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
@@ -2191,6 +2274,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.FlatUserData().size() * sizeof(u32);
+                if (CmdCapture::On()) [[unlikely]] {
+                    CmdCapture::BoundBuffer('u', 0, ubo_size, 0, false);
+                }
                 if (FrameCapture::Active()) {
                     FrameCapture::Buffer(stage.pgm_hash, binding.buffer, 0,
                                          stage.FlatUserData().data(), ubo_size);
@@ -2266,6 +2352,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
+                }
+                if (CmdCapture::On()) [[unlikely]] {
+                    CmdCapture::BoundBuffer('s', vsharp.base_address, size, vsharp.GetStride(),
+                                            desc.is_written);
                 }
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
@@ -2571,6 +2661,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             image.usage.texture |= !is_storage;
             if (FrameCapture::Active()) {
                 FrameCapture::Sampled(image.info, is_storage);
+                if (CmdCapture::On()) {
+                    CmdCapture::Texture(image.info, is_storage);
+                }
             }
 
             vk::ImageView view = *image_view.image_view;
@@ -3135,6 +3228,38 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     if (key.motion_vectors) {
         object_motion->Attach(state, state.width, state.height);
     }
+    // bbport: command list capture: the guest targets behind the attachments.
+    if (CmdCapture::On()) [[unlikely]] {
+        const auto target = [&](VideoCore::ImageId id, const vk::ImageView view,
+                                const VideoCore::ImageViewInfo& view_info) {
+            const auto& info = texture_cache.GetImage(id).info;
+            return CmdCapture::Target{
+                .view = std::bit_cast<u64>(static_cast<VkImageView>(view)),
+                .address = info.guest_address,
+                .format = u32(info.pixel_format),
+                .width = info.size.width,
+                .height = info.size.height,
+                .mip = u16(view_info.range.base.level),
+                .layer = u16(view_info.range.base.layer),
+                .samples = u8(info.num_samples),
+                .display = FrameCapture::IsDisplayBuffer(info.guest_address),
+                .proxy = reduced || color_redirected || depth_redirected,
+            };
+        };
+        std::array<CmdCapture::Target, AmdGpu::NUM_COLOR_BUFFERS> colors{};
+        for (u32 cb = 0; cb < state.num_color_attachments && cb < colors.size(); ++cb) {
+            if (cb_descs[cb].first && state.color_attachments[cb].image_view) {
+                colors[cb] = target(cb_descs[cb].first, state.color_attachments[cb].image_view,
+                                    cb_descs[cb].second.view_info);
+            }
+        }
+        CmdCapture::Target depth{};
+        if (db_desc.first && state.depth_stencil_attachment.image_view) {
+            depth = target(db_desc.first, state.depth_stencil_attachment.image_view,
+                           db_desc.second.view_info);
+        }
+        CmdCapture::NoteTargets(colors.data(), state.num_color_attachments, &depth);
+    }
     return state;
 }
 
@@ -3183,6 +3308,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     DrainDrawPipe();
+    const CmdCapture::Scope capture_scope{"DMA fill (DmaData)"};
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
@@ -3204,6 +3330,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     DrainDrawPipe();
+    const CmdCapture::Scope capture_scope{"DMA copy (DmaData, GDS)"};
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {

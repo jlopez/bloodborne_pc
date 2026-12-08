@@ -130,13 +130,18 @@ void Write(VAddr presented) {
 void FrameCapture::OnFlip(VAddr presented_address) {
     last_presented.store(presented_address, std::memory_order_relaxed);
     flips.fetch_add(1, std::memory_order_release);
+    CmdCapture::OnVideoOutFlip();
     static const char* trigger = std::getenv("BB_CAPTURE_TRIGGER");
-    if (trigger && state.load(std::memory_order_relaxed) == Idle &&
-        std::filesystem::exists(trigger)) {
+    if (trigger && std::filesystem::exists(trigger)) {
         std::error_code ec;
         std::filesystem::remove(trigger, ec);
-        state.store(Armed, std::memory_order_release);
-        std::printf("Frame capture: armed\n");
+        // bbport: the trigger file arms the command list capture; this text analyzer only when
+        // BB_CAPTURE_DIR says where its files go.
+        CmdCapture::Arm("trigger file (BB_CAPTURE_TRIGGER)");
+        if (std::getenv("BB_CAPTURE_DIR") && state.load(std::memory_order_relaxed) == Idle) {
+            state.store(Armed, std::memory_order_release);
+            std::printf("Frame capture: armed\n");
+        }
     }
 }
 
@@ -170,6 +175,10 @@ void FrameCapture::AddDisplayBuffer(VAddr address) {
 
 void FrameCapture::BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_colors,
                              const VideoCore::ImageInfo* depth) {
+    // Active() is also true for a command list capture: this analyzer was not armed then.
+    if (state.load(std::memory_order_relaxed) == Idle) {
+        return;
+    }
     std::vector<Target> targets;
     bool display = false;
     {
@@ -245,6 +254,9 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
 }
 
 void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size) {
+    if (state.load(std::memory_order_relaxed) != Recording) {
+        return;
+    }
     const u64 bytes = std::min<u64>(size, 1024) & ~u64(3);
     std::string out = std::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,
                                   slot, address, size);
@@ -259,13 +271,13 @@ void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* d
 }
 
 void FrameCapture::Sampled(const VideoCore::ImageInfo& info, bool storage) {
-    if (pending_sampled.size() < 64) {
+    if (pending_sampled.size() < 64 && state.load(std::memory_order_relaxed) == Recording) {
         pending_sampled.emplace_back(ToTarget(info), storage);
     }
 }
 
 void FrameCapture::Note(const char* text) {
-    if (!entries.empty()) {
+    if (!entries.empty() && state.load(std::memory_order_relaxed) == Recording) {
         entries.back().note += text;
     }
 }

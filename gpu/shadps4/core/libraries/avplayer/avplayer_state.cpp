@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
@@ -426,9 +427,15 @@ std::optional<bool> AvPlayerState::OnBufferingCheckEvent(u32 num_frames) {
     return m_up_source->HasFrames(num_frames);
 }
 
+bool AvTraceOn();
+long long AvTraceMs();
+
 // Called inside CONTROLLER thread
 void AvPlayerState::EmitEvent(AvPlayerEvents event_id, void* event_data) {
     LOG_INFO(Lib_AvPlayer, "Sending event to the game: id = {}", magic_enum::enum_name(event_id));
+    if (AvTraceOn()) { // bbport: BB_AVPLAYER_TRACE (avplayer.cpp)
+        std::fprintf(stderr, "AVTRACE %lld event %d\n", AvTraceMs(), int(event_id));
+    }
     const auto callback = m_init_data.event_replacement.event_callback;
     if (callback) {
         const auto ptr = m_init_data.event_replacement.object_ptr;

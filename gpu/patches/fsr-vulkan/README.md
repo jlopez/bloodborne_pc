@@ -11,3 +11,7 @@ patches here to its working tree when they are not applied yet:
   retires that frame with the imported views. Without it every constant buffer and descriptor
   set the bridge made (one allocation each, per generated frame) was kept until the context
   was destroyed: video memory grew by about 60 MiB a second until the device was lost.
+- `0004-...`: the FFX Vulkan backend takes a device-local, host-visible memory type when it
+  is the only device-local one (unified memory: KosmicKrisp on Apple GPUs has a single type).
+  It skipped such types for device-local-only requests, so no FSR 3 context could be made on
+  macOS. GPUs with a separate device-local type choose as before.

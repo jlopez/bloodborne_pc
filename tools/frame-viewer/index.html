@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bbport frame capture viewer</title>
+<!--
+  Viewer for the command list captures of bbport (frame.json, written by
+  gpu/shadps4/video_core/renderer_vulkan/vk_command_capture.cpp). Open this file in a browser
+  (file:// is fine: nothing is fetched) and pick or drop a frame.json.
+  The model code (no DOM) is the script with id "model": tools/frame-viewer/test.js runs it in
+  Node against a real capture.
+-->
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff; --fg: #1d1d1f; --muted: #6b6b73; --line: #d9d9de; --panel: #f6f6f8;
+  --hover: #eef0f4; --sel: #d3e2ff; --accent: #0b5fcc; --badge: #ececf1; --brk: #c2410c;
+  --brk-bg: #fff1e6; --ok: #1f7a35; --warn: #b3261e; --load: #b45309; --clear: #1f7a35;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1d1e21; --fg: #e4e4e7; --muted: #9b9ba3; --line: #36373c; --panel: #24252a;
+    --hover: #2b2d33; --sel: #263d66; --accent: #82adff; --badge: #33353b; --brk: #fb923c;
+    --brk-bg: #3a2616; --ok: #7bd389; --warn: #ff8a80; --load: #f5b45a; --clear: #7bd389;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; }
+header { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+header .title { font-weight: 600; margin-right: 6px; }
+header .file { color: var(--muted); max-width: 32ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button, select, input[type=search] { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 3px 8px; }
+button { cursor: pointer; }
+button:hover { background: var(--hover); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; border-right: 1px solid var(--line); }
+.seg button:last-child { border-right: 0; }
+.seg button.on { background: var(--sel); }
+input[type=search] { width: 30ch; }
+#matches { color: var(--muted); min-width: 10ch; }
+main { flex: 1; display: flex; min-height: 0; }
+#left { flex: 0 0 56%; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--line); }
+#detail { flex: 1; overflow: auto; padding: 10px 14px; min-width: 0; }
+.vlist { flex: 1; overflow: auto; position: relative; outline: none; }
+.vlist .spacer { width: 1px; }
+.vlist .rows { position: absolute; left: 0; right: 0; top: 0; }
+.row { height: 22px; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; padding-right: 8px; border-left: 3px solid transparent; }
+.row:hover { background: var(--hover); }
+.row.sel { background: var(--sel); }
+.row.brk { border-left-color: var(--brk); }
+.row.pass { border-top: 1px solid var(--brk); font-weight: 500; }
+.row.match .lbl { text-decoration: underline dotted var(--accent); }
+.tog { display: inline-block; width: 14px; text-align: center; color: var(--muted); cursor: pointer; user-select: none; }
+.mono, .addr, .idx { font-family: var(--mono); font-size: 12px; }
+.addr, .muted { color: var(--muted); }
+.op { font-weight: 600; }
+.badge { display: inline-block; padding: 0 5px; margin-left: 5px; border-radius: 4px; background: var(--badge); font-size: 11px; line-height: 16px; vertical-align: 1px; }
+.badge.brk { background: var(--brk-bg); color: var(--brk); }
+.badge.load { color: var(--load); }
+.badge.clear { color: var(--clear); }
+.badge.warn { color: var(--warn); }
+.kind { color: var(--accent); }
+#placeholder { padding: 40px; color: var(--muted); max-width: 70ch; }
+#drop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(11, 95, 204, 0.15); border: 3px dashed var(--accent); font-size: 20px; z-index: 10; pointer-events: none; }
+#drop.on { display: flex; }
+h2 { font-size: 15px; margin: 0 0 6px; }
+h3 { font-size: 13px; margin: 14px 0 4px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+table { border-collapse: collapse; }
+td, th { padding: 2px 8px 2px 0; text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 500; }
+table.grid td, table.grid th { border-bottom: 1px solid var(--line); padding: 3px 10px 3px 4px; }
+table.kv td:first-child { color: var(--muted); white-space: nowrap; }
+a { color: var(--accent); text-decoration: none; cursor: pointer; }
+a:hover { text-decoration: underline; }
+.raw { font-family: var(--mono); font-size: 12px; white-space: pre; }
+.panel { flex: 1; overflow: auto; padding: 8px 10px; }
+#passes table.grid { font-size: 12px; }
+#passes table.grid td { white-space: nowrap; }
+#passes tr.data:hover { background: var(--hover); cursor: pointer; }
+#passes th { cursor: pointer; position: sticky; top: 0; background: var(--bg); }
+.cards { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.card { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; min-width: 13ch; }
+.card .v { font-size: 18px; font-weight: 600; }
+.card .k { color: var(--muted); font-size: 11px; }
+.bar { display: inline-block; height: 8px; background: var(--brk); border-radius: 2px; vertical-align: middle; }
+.note { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="title">Frame capture</span>
+  <button id="open">Open frame.json</button>
+  <input id="file" type="file" accept=".json,application/json" hidden>
+  <span class="file" id="filename">no file</span>
+  <span class="seg" id="tabs"><button data-tab="tree" class="on">Tree</button><button data-tab="passes">Passes</button><button data-tab="summary">Summary</button></span>
+  <span class="seg" id="grouping"><button data-g="ps4" class="on">PS4 commands</button><button data-g="renderer">Renderer</button></span>
+  <input id="search" type="search" placeholder="Filter: opcode, address, text (terms AND)">
+  <span id="matches"></span>
+  <button id="expand" title="Expand all">Expand all</button>
+  <button id="collapse" title="Collapse all">Collapse all</button>
+</header>
+<main>
+  <section id="left">
+    <div id="tree" class="vlist" tabindex="0"><div class="spacer"></div><div class="rows"></div></div>
+    <div id="passes" class="panel" hidden></div>
+    <div id="summary" class="panel" hidden></div>
+  </section>
+  <section id="detail">
+    <div id="placeholder">
+      <h2>bbport frame capture viewer</h2>
+      <p>Open or drop a <span class="mono">frame.json</span> written by a command list capture
+      (F9 in the game window, or the file named by <span class="mono">BB_CAPTURE_TRIGGER</span>;
+      the captures go to <span class="mono">&lt;user&gt;/captures/frame-&lt;time&gt;/</span>).</p>
+      <p>The tree shows the frame in execution order, grouped by PS4 submissions and command
+      buffers, or by Vulkan render passes. Selecting an item shows its fields and links to what it
+      caused or was caused by on the other side. "Passes" lists every render pass with its
+      load/store traffic and why it ended.</p>
+    </div>
+  </section>
+</main>
+<div id="drop">Drop frame.json</div>
+
+<script id="model">
+"use strict";
+/* Frame model: no DOM. Builds the two trees, pass statistics, labels and search text. */
+const FrameModel = (() => {
+  const PS4_KINDS = new Set(["submission", "cmdbuf", "packet"]);
+
+  /** Bits per pixel of one aspect from a Vulkan format name (vk::to_string, no "e"). */
+  function formatBits(format, role) {
+    if (!format || typeof format !== "string") return 32;
+    const m = format.match(/^((?:[RGBADSXE]\d+)+)/);
+    if (!m) return 32;
+    const parts = [...m[1].matchAll(/([RGBADSXE])(\d+)/g)].map((p) => [p[1], +p[2]]);
+    if (role === "depth") { const d = parts.find((p) => p[0] === "D"); return d ? d[1] : 32; }
+    if (role === "stencil") { const s = parts.find((p) => p[0] === "S"); return s ? s[1] : 8; }
+    return parts.reduce((a, p) => a + p[1], 0) || 32;
+  }
+
+  /** Load/store traffic of a pass: megapixels and bytes, depth and stencil of one image once. */
+  function passTraffic(p) {
+    const area = (p.area ? p.area[0] * p.area[1] : 0) * Math.max(p.layers || 1, 1);
+    const out = { area, mpLoaded: 0, mpStored: 0, bytesLoaded: 0, bytesStored: 0, loads: 0, clears: 0, stores: 0 };
+    let dsLoaded = false, dsStored = false;
+    for (const a of p.attachments || []) {
+      const load = a.load === "Load", store = a.store === "Store";
+      if (load) out.loads++; else if (a.load === "Clear") out.clears++;
+      if (store) out.stores++;
+      const samples = a.samples || 1;
+      if (a.role === "color") {
+        const bytes = area * formatBits(a.format, "color") / 8 * samples;
+        if (load) { out.mpLoaded += area / 1e6; out.bytesLoaded += bytes; }
+        if (store) { out.mpStored += area / 1e6; out.bytesStored += bytes; }
+      } else {
+        // Depth and stencil of one image: its pixels count once, the bytes per aspect.
+        const bytes = area * formatBits(a.format, a.role) / 8 * samples;
+        if (load) out.bytesLoaded += bytes;
+        if (store) out.bytesStored += bytes;
+        dsLoaded = dsLoaded || load;
+        dsStored = dsStored || store;
+      }
+    }
+    if (dsLoaded) out.mpLoaded += area / 1e6;
+    if (dsStored) out.mpStored += area / 1e6;
+    return out;
+  }
+
+  function hex(v) { return typeof v === "string" ? v : "0x" + Number(v).toString(16); }
+
+  function build(json) {
+    const events = Array.isArray(json.events) ? json.events : [];
+    const byId = new Map();
+    for (const e of events) byId.set(e.id, e);
+    const push = (map, k, v) => { let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(v); };
+
+    // PS4 commands: submission -> command buffer -> packet; nested buffers under their
+    // IndirectBuffer packet.
+    const ps4 = { roots: [], children: new Map(), parent: new Map() };
+    for (const e of events) {
+      if (!PS4_KINDS.has(e.kind)) continue;
+      const p = e.parent;
+      if (p != null && byId.has(p) && PS4_KINDS.has(byId.get(p).kind)) {
+        push(ps4.children, p, e.id);
+        ps4.parent.set(e.id, p);
+      } else ps4.roots.push(e.id);
+    }
+
+    // Renderer: render passes (pass_begin) hold their draws, their end and whatever else
+    // happened while they were open on the same scheduler; the rest is top level.
+    const rend = { roots: [], children: new Map(), parent: new Map() };
+    const open = new Map();
+    const passes = [];
+    for (const e of events) {
+      if (PS4_KINDS.has(e.kind)) continue;
+      if (e.kind === "pass_begin") {
+        rend.roots.push(e.id);
+        open.set(e.scheduler, e.id);
+        passes.push(e);
+        continue;
+      }
+      let parent = null;
+      if ((e.kind === "draw" || e.kind === "pass_end") && e.parent != null && byId.has(e.parent)) parent = e.parent;
+      else if (e.scheduler && open.has(e.scheduler)) parent = open.get(e.scheduler);
+      else if (!e.scheduler && (e.thread === "gpu" || e.thread === "draw") && open.has("draw")) parent = open.get("draw");
+      if (parent != null) { push(rend.children, parent, e.id); rend.parent.set(e.id, parent); }
+      else rend.roots.push(e.id);
+      if (e.kind === "pass_end" && e.scheduler) open.delete(e.scheduler);
+    }
+
+    // Passes: number, traffic, end.
+    const passInfo = new Map();
+    passes.forEach((p, i) => {
+      const end = p.pass_end != null ? byId.get(p.pass_end) : null;
+      const cause = end && end.cause != null ? byId.get(end.cause) : null;
+      passInfo.set(p.id, {
+        number: i + 1, begin: p, end, traffic: passTraffic(p),
+        reason: end ? end.reason : "(still open at the end of the capture)",
+        context: end ? end.context || "" : "",
+        causeOp: cause ? (cause.kind === "packet" ? cause.op : cause.kind) : "(no cause)",
+        next: end && end.next_event != null ? byId.get(end.next_event) : null,
+      });
+    });
+
+    // Packets that ended or began a pass: marked in the PS4 tree.
+    const breaks = new Map();
+    for (const e of events) {
+      if ((e.kind === "pass_end" || e.kind === "pass_begin") && e.cause != null) {
+        push(breaks, e.cause, e.id);
+      }
+    }
+    return { json, events, byId, ps4, rend, passes, passInfo, breaks, searchCache: new Map() };
+  }
+
+  function isPs4(e) { return PS4_KINDS.has(e.kind); }
+
+  function tree(model, grouping) { return grouping === "ps4" ? model.ps4 : model.rend; }
+
+  /** Visible rows of a grouping: {id, depth, kids, open, match}. */
+  function flatten(model, grouping, expanded, filter) {
+    const t = tree(model, grouping);
+    const rows = [];
+    let visible = null;
+    if (filter) {
+      visible = new Set();
+      for (const id of filter) {
+        let cur = id;
+        while (cur != null && !visible.has(cur)) {
+          visible.add(cur);
+          cur = t.parent.get(cur);
+        }
+      }
+    }
+    const stack = [];
+    for (let i = t.roots.length - 1; i >= 0; i--) stack.push([t.roots[i], 0]);
+    while (stack.length) {
+      const [id, depth] = stack.pop();
+      if (visible && !visible.has(id)) continue;
+      const kids = t.children.get(id) || [];
+      const isOpen = filter ? true : expanded.has(id);
+      rows.push({ id, depth, kids: kids.length, open: isOpen, match: filter ? filter.has(id) : false });
+      if (isOpen) for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], depth + 1]);
+    }
+    return rows;
+  }
+
+  function ancestors(model, grouping, id) {
+    const t = tree(model, grouping);
+    const out = [];
+    let cur = t.parent.get(id);
+    while (cur != null) { out.push(cur); cur = t.parent.get(cur); }
+    return out;
+  }
+
+  /** The low 32 bits: guest shader hashes are 32-bit values in 64-bit fields. */
+  function shortHash(h) { return h ? String(h).slice(-8) : ""; }
+
+  function attachmentsShort(p) {
+    const letter = { Load: "L", Clear: "C", DontCare: "-", Store: "S", None: "-" };
+    return (p.attachments || []).map((a) => (a.role === "color" ? "C" + a.slot : a.role === "depth" ? "D" : "St") +
+      ":" + (letter[a.load] || "?") + (letter[a.store] || "?")).join(" ");
+  }
+
+  /** Row label: {text, sub, badges: [{t, cls}]}. */
+  function label(model, e) {
+    const badges = [];
+    let text = "", sub = "";
+    switch (e.kind) {
+      case "submission": text = `${e.call} #${e.serial}`; break;
+      case "cmdbuf": text = `${e.buffer}${e.pair ? " " + e.pair : ""}`; sub = `${hex(e.addr)} · ${e.size_dw} dw`; break;
+      case "packet": {
+        text = `[${e.index}] ${e.op}`;
+        sub = (e.text || "") + "  " + hex(e.addr);
+        const br = model.breaks.get(e.id);
+        if (br) {
+          for (const id of br) {
+            const b = model.byId.get(id);
+            if (b.kind === "pass_end") {
+              const info = b.pass != null ? model.passInfo.get(b.pass) : null;
+              badges.push({ t: `ends pass ${info ? "#" + info.number : "(earlier)"}: ${b.reason}`, cls: "brk" });
+            }
+          }
+        }
+        const prod = e.produced || [];
+        const draws = prod.filter((id) => model.byId.get(id).kind === "draw").length;
+        if (draws) badges.push({ t: draws === 1 ? "draw" : draws + " draws", cls: "" });
+        if (prod.some((id) => model.byId.get(id).kind === "dispatch")) badges.push({ t: "dispatch", cls: "" });
+        const dropped = prod.find((id) => model.byId.get(id).kind === "draw_dropped");
+        if (dropped) badges.push({ t: "no draw: " + model.byId.get(dropped).reason, cls: "warn" });
+        break;
+      }
+      case "pass_begin": {
+        const info = model.passInfo.get(e.id);
+        text = `Pass #${info.number} ${e.area[0]}×${e.area[1]}${e.layers > 1 ? "×" + e.layers : ""}`;
+        sub = `${e.draws} draw${e.draws === 1 ? "" : "s"} · ${attachmentsShort(e)} · ${(info.traffic.mpLoaded + info.traffic.mpStored).toFixed(1)} MP`;
+        if (info.traffic.loads) badges.push({ t: `${info.traffic.loads} load`, cls: "load" });
+        if (info.traffic.clears) badges.push({ t: `${info.traffic.clears} clear`, cls: "clear" });
+        if (e.same_targets_as_previous) badges.push({ t: "same targets as previous", cls: "" });
+        badges.push({ t: "ends: " + info.reason, cls: "brk" });
+        if (e.scheduler !== "draw") badges.push({ t: e.scheduler, cls: "" });
+        break;
+      }
+      case "pass_end": text = "end of pass"; sub = e.reason + (e.context ? ` [${e.context}]` : ""); break;
+      case "draw": {
+        const s = e.shaders || {};
+        text = `draw ${e.type}`;
+        sub = `${e.count}${e.instances > 1 ? "×" + e.instances : ""} · vs ${shortHash(s.vs)} ps ${shortHash(s.ps)}`;
+        if (e.textures) badges.push({ t: e.textures.length + " tex", cls: "" });
+        break;
+      }
+      case "draw_dropped": text = "no draw"; sub = e.reason; badges.push({ t: "dropped", cls: "warn" }); break;
+      case "dispatch": text = "dispatch"; sub = `${(e.groups || []).join("×")} · cs ${shortHash(e.shaders && e.shaders.cs)}`; break;
+      case "copy": text = e.op; sub = `${fmtBytes(e.bytes)}${e.context ? " · " + e.context : ""}`; break;
+      case "barrier": text = "pipeline barrier"; sub = `${e.image_barriers} image${e.image_barriers === 1 ? "" : "s"}${e.memory_barrier ? " + memory" : ""}`; break;
+      case "submit": text = `queue submit (${e.scheduler})`; sub = e.context || ""; badges.push({ t: "submit", cls: "brk" }); break;
+      case "gpu_wait": text = "wait for the GPU"; sub = `${e.waited_us} µs${e.context ? " · " + e.context : ""}`; break;
+      case "present": text = "present"; sub = `${hex(e.display_buffer)} ${e.size ? e.size.join("×") : ""}`; break;
+      case "command": text = "queued GPU command"; break;
+      default: text = e.kind;
+    }
+    if (!isPs4(e) && e.cause == null && e.kind !== "pass_begin" && e.kind !== "command") badges.push({ t: "no cause", cls: "warn" });
+    return { text, sub, badges };
+  }
+
+  function fmtBytes(n) {
+    if (n == null) return "";
+    if (n >= 1 << 30) return (n / (1 << 30)).toFixed(2) + " GiB";
+    if (n >= 1 << 20) return (n / (1 << 20)).toFixed(2) + " MiB";
+    if (n >= 1 << 10) return (n / (1 << 10)).toFixed(1) + " KiB";
+    return n + " B";
+  }
+
+  /** Lower-case text a filter is matched against. */
+  function searchText(model, e) {
+    let s = model.searchCache.get(e.id);
+    if (s !== undefined) return s;
+    const parts = ["#" + e.id, e.kind];
+    for (const k of ["op", "text", "addr", "reason", "context", "call", "buffer", "scheduler", "type", "pipeline", "thread", "display_buffer"]) {
+      if (e[k] != null) parts.push(String(e[k]));
+    }
+    if (e.decoded) {
+      for (const [k, v] of Object.entries(e.decoded)) {
+        if (k === "registers") for (const r of v) parts.push(r.reg, r.name || "", r.value);
+        else parts.push(k + "=" + v);
+      }
+    }
+    if (e.shaders) parts.push(...Object.values(e.shaders));
+    for (const list of [e.attachments, e.textures, e.buffers, e.images]) {
+      if (list) for (const a of list) parts.push(a.addr || a.image || "", a.format || "", a.kind || "");
+    }
+    if (e.src) parts.push(JSON.stringify(e.src));
+    if (e.dst) parts.push(JSON.stringify(e.dst));
+    if (e.kind === "pass_begin") {
+      const info = model.passInfo.get(e.id);
+      parts.push("pass" + info.number, info.reason);
+    }
+    s = parts.join(" ").toLowerCase();
+    model.searchCache.set(e.id, s);
+    return s;
+  }
+
+  /** Ids matching all terms of `query` ("id:123" matches one id). */
+  function search(model, query) {
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return null;
+    const out = new Set();
+    for (const e of model.events) {
+      const s = searchText(model, e);
+      if (terms.every((t) => (t.startsWith("id:") ? e.id === +t.slice(3) : s.includes(t)))) out.add(e.id);
+    }
+    return out;
+  }
+
+  return { build, flatten, ancestors, label, search, searchText, passTraffic, formatBits, fmtBytes, isPs4, hex };
+})();
+if (typeof module !== "undefined") module.exports = FrameModel;
+</script>
+
+<script>
+"use strict";
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const ROW = 22;
+  const state = { model: null, grouping: "ps4", tab: "tree", expanded: { ps4: new Set(), renderer: new Set() },
+    filter: null, rows: [], selected: null, passSort: { key: "number", dir: 1 } };
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  // ---- loading ----
+  function load(text, name) {
+    const t0 = performance.now();
+    let json;
+    try { json = JSON.parse(text); } catch (err) { alert("Not JSON: " + err.message); return; }
+    if (!json.events) { alert("No events: is this a frame.json of a command list capture?"); return; }
+    const model = FrameModel.build(json);
+    state.model = model;
+    state.expanded = { ps4: new Set(), renderer: new Set() };
+    // Submissions and command buffers start open, packets are listed.
+    for (const id of model.ps4.roots) state.expanded.ps4.add(id);
+    for (const [id] of model.ps4.children) if (model.byId.get(id).kind !== "packet") state.expanded.ps4.add(id);
+    state.filter = null;
+    $("#search").value = "";
+    state.selected = null;
+    $("#filename").textContent = `${name} · ${model.events.length} events · ${model.passes.length} passes`;
+    $("#filename").title = name;
+    refreshTree();
+    renderPasses();
+    renderSummary();
+    showSummaryDetail();
+    console.log(`frame.json loaded in ${(performance.now() - t0).toFixed(0)} ms`);
+  }
+  function readFile(file) {
+    const r = new FileReader();
+    r.onload = () => load(r.result, file.name);
+    r.readAsText(file);
+  }
+  $("#open").onclick = () => $("#file").click();
+  $("#file").onchange = (ev) => { if (ev.target.files[0]) readFile(ev.target.files[0]); };
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (ev) => { ev.preventDefault(); dragDepth++; $("#drop").classList.add("on"); });
+  window.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#drop").classList.remove("on"); } });
+  window.addEventListener("dragover", (ev) => ev.preventDefault());
+  window.addEventListener("drop", (ev) => {
+    ev.preventDefault(); dragDepth = 0; $("#drop").classList.remove("on");
+    const f = ev.dataTransfer.files[0];
+    if (f) readFile(f);
+  });
+
+  // ---- tabs and grouping ----
+  function setTab(tab) {
+    state.tab = tab;
+    for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
+    $("#tree").hidden = tab !== "tree";
+    $("#passes").hidden = tab !== "passes";
+    $("#summary").hidden = tab !== "summary";
+    if (tab === "tree") renderRows();
+  }
+  function setGrouping(g) {
+    state.grouping = g;
+    for (const b of document.querySelectorAll("#grouping button")) b.classList.toggle("on", b.dataset.g === g);
+    refreshTree();
+  }
+  for (const b of document.querySelectorAll("#tabs button")) b.onclick = () => setTab(b.dataset.tab);
+  for (const b of document.querySelectorAll("#grouping button")) b.onclick = () => setGrouping(b.dataset.g);
+  const groupKey = () => (state.grouping === "ps4" ? "ps4" : "renderer");
+
+  // ---- tree ----
+  function refreshTree() {
+    if (!state.model) return;
+    state.rows = FrameModel.flatten(state.model, state.grouping, state.expanded[groupKey()], state.filter);
+    $("#tree .spacer").style.height = state.rows.length * ROW + "px";
+    renderRows();
+  }
+  function renderRows() {
+    const box = $("#tree");
+    if (!state.model || box.hidden) return;
+    const first = Math.max(0, Math.floor(box.scrollTop / ROW) - 10);
+    const last = Math.min(state.rows.length, Math.ceil((box.scrollTop + box.clientHeight) / ROW) + 10);
+    const html = [];
+    for (let i = first; i < last; i++) {
+      const r = state.rows[i];
+      const e = state.model.byId.get(r.id);
+      const l = FrameModel.label(state.model, e);
+      const cls = ["row"];
+      if (r.id === state.selected) cls.push("sel");
+      if (e.kind === "pass_begin") cls.push("pass");
+      if (e.kind === "packet" && state.model.breaks.has(e.id)) cls.push("brk");
+      if (e.kind === "pass_end" || e.kind === "submit") cls.push("brk");
+      if (r.match) cls.push("match");
+      const tog = r.kids ? (r.open ? "▾" : "▸") : "";
+      html.push(`<div class="${cls.join(" ")}" data-i="${i}" style="position:absolute;top:${i * ROW}px;left:0;right:0;padding-left:${4 + r.depth * 16}px">` +
+        `<span class="tog" data-t="${i}">${tog}</span><span class="lbl"><span class="${e.kind === "packet" ? "op" : "kind"}">${esc(l.text)}</span> ` +
+        `<span class="muted">${esc(l.sub)}</span></span>${l.badges.map((b) => `<span class="badge ${b.cls}">${esc(b.t)}</span>`).join("")}</div>`);
+    }
+    box.querySelector(".rows").innerHTML = html.join("");
+  }
+  // A screenful of rows is cheap to rebuild: at once, so fast scrolling never shows a gap.
+  $("#tree").addEventListener("scroll", renderRows);
+  window.addEventListener("resize", renderRows);
+  $("#tree").addEventListener("click", (ev) => {
+    const t = ev.target.closest("[data-t]");
+    const rowEl = ev.target.closest(".row");
+    if (!rowEl) return;
+    const r = state.rows[+rowEl.dataset.i];
+    if (t && r.kids && !state.filter) { toggle(r.id); return; }
+    select(r.id, false);
+  });
+  $("#tree").addEventListener("dblclick", (ev) => {
+    const rowEl = ev.target.closest(".row");
+    if (rowEl && !state.filter) toggle(state.rows[+rowEl.dataset.i].id);
+  });
+  function toggle(id) {
+    const set = state.expanded[groupKey()];
+    if (set.has(id)) set.delete(id); else set.add(id);
+    refreshTree();
+  }
+  $("#tree").addEventListener("keydown", (ev) => {
+    if (!state.rows.length) return;
+    let i = state.rows.findIndex((r) => r.id === state.selected);
+    const r = state.rows[i];
+    if (ev.key === "ArrowDown") i = Math.min(state.rows.length - 1, i + 1);
+    else if (ev.key === "ArrowUp") i = Math.max(0, i - 1);
+    else if (ev.key === "PageDown") i = Math.min(state.rows.length - 1, i + 20);
+    else if (ev.key === "PageUp") i = Math.max(0, i - 20);
+    else if (ev.key === "ArrowRight" && r && r.kids && !r.open && !state.filter) { toggle(r.id); ev.preventDefault(); return; }
+    else if (ev.key === "ArrowLeft" && r) {
+      if (r.kids && r.open && !state.filter) { toggle(r.id); ev.preventDefault(); return; }
+      const parent = FrameModel.ancestors(state.model, state.grouping, r.id)[0];
+      if (parent != null) select(parent, true);
+      ev.preventDefault();
+      return;
+    } else return;
+    ev.preventDefault();
+    if (i >= 0) select(state.rows[i].id, true);
+  });
+  function scrollToRow(i) {
+    const box = $("#tree");
+    const top = i * ROW;
+    if (top < box.scrollTop || top + ROW > box.scrollTop + box.clientHeight) box.scrollTop = Math.max(0, top - box.clientHeight / 3);
+  }
+
+  /** Selects an event; `reveal`: switch grouping and expand so the tree shows it. */
+  function select(id, reveal) {
+    const model = state.model;
+    const e = model.byId.get(id);
+    if (!e) return;
+    state.selected = id;
+    if (reveal) {
+      const g = FrameModel.isPs4(e) ? "ps4" : "renderer";
+      if (g !== state.grouping) setGrouping(g);
+      if (state.filter && !state.rows.some((r) => r.id === id)) { state.filter = null; $("#search").value = ""; $("#matches").textContent = ""; }
+      for (const a of FrameModel.ancestors(model, state.grouping, id)) state.expanded[groupKey()].add(a);
+      if (state.tab !== "tree") setTab("tree");
+      refreshTree();
+      const i = state.rows.findIndex((r) => r.id === id);
+      if (i >= 0) scrollToRow(i);
+    }
+    renderRows();
+    renderDetail(e);
+  }
+
+  $("#expand").onclick = () => {
+    if (!state.model) return;
+    const t = state.grouping === "ps4" ? state.model.ps4 : state.model.rend;
+    for (const [id] of t.children) state.expanded[groupKey()].add(id);
+    refreshTree();
+  };
+  $("#collapse").onclick = () => { state.expanded[groupKey()].clear(); refreshTree(); };
+
+  // ---- search ----
+  let searchTimer = 0;
+  $("#search").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      if (!state.model) return;
+      const q = $("#search").value.trim();
+      const all = FrameModel.search(state.model, q);
+      if (!all) {
+        state.filter = null;
+        $("#matches").textContent = "";
+        refreshTree();
+        // Back to the selection, if any, in the unfiltered tree.
+        const i = state.rows.findIndex((r) => r.id === state.selected);
+        if (i >= 0) scrollToRow(i);
+        return;
+      }
+      // Matches of the current grouping; the count of the other one is shown too.
+      const mine = new Set(), other = [];
+      for (const id of all) (FrameModel.isPs4(state.model.byId.get(id)) === (state.grouping === "ps4") ? mine.add(id) : other.push(id));
+      state.filter = mine;
+      $("#matches").textContent = `${mine.size} here${other.length ? ", " + other.length + " in the other tree" : ""}`;
+      if (state.tab !== "tree") setTab("tree");
+      $("#tree").scrollTop = 0;
+      refreshTree();
+    }, 200);
+  });
+  $("#search").addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" || !state.filter) return;
+    const ids = state.rows.filter((r) => r.match).map((r) => r.id);
+    if (!ids.length) return;
+    const at = ids.indexOf(state.selected);
+    const next = ids[(at + (ev.shiftKey ? ids.length - 1 : 1)) % ids.length];
+    select(next, false);
+    scrollToRow(state.rows.findIndex((r) => r.id === next));
+  });
+
+  // ---- detail ----
+  function link(id, text) {
+    const e = state.model.byId.get(id);
+    if (!e) return `<span class="muted">#${esc(id)} (not in the capture)</span>`;
+    const l = FrameModel.label(state.model, e);
+    return `<a data-id="${id}">#${id} ${esc(text || l.text)}</a> <span class="muted">${esc(l.sub).slice(0, 120)}</span>`;
+  }
+  function kv(rows) {
+    return `<table class="kv">${rows.filter((r) => r[1] !== undefined && r[1] !== null && r[1] !== "").map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`).join("")}</table>`;
+  }
+  function table(cols, rows) {
+    return `<table class="grid"><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
+  }
+  const SKIP = new Set(["raw", "decoded", "produced", "attachments", "textures", "buffers", "images", "src", "dst", "shaders", "kind", "id", "cause", "parent", "pass", "pass_end", "next_event", "previous_pass", "text", "context"]);
+  function renderDetail(e) {
+    const m = state.model;
+    const l = FrameModel.label(m, e);
+    const h = [];
+    h.push(`<h2>#${e.id} <span class="kind">${esc(e.kind)}</span> ${esc(l.text)}</h2>`);
+    if (e.text) h.push(`<div>${esc(e.text)}</div>`);
+    if (l.badges.length) h.push(`<div>${l.badges.map((b) => `<span class="badge ${b.cls}">${esc(b.t)}</span>`).join("")}</div>`);
+
+    const fields = [];
+    for (const [k, v] of Object.entries(e)) {
+      if (SKIP.has(k) || (v !== null && typeof v === "object" && !Array.isArray(v))) continue;
+      fields.push([k, `<span class="mono">${esc(Array.isArray(v) ? v.join(" × ") : v)}</span>`]);
+    }
+    if (e.context) fields.push(["context", esc(e.context)]);
+    h.push("<h3>Fields</h3>" + kv(fields));
+
+    // Cross references.
+    const refs = [];
+    if (e.cause != null) refs.push(["caused by", link(e.cause)]);
+    else if (!FrameModel.isPs4(e) && e.kind !== "pass_begin") refs.push(["caused by", `<span class="muted">nothing identifiable${e.thread ? " (thread " + esc(e.thread) + ")" : ""}</span>`]);
+    if (e.parent != null) refs.push([FrameModel.isPs4(e) ? "in" : "pass", link(e.parent)]);
+    if (e.pass_end != null) refs.push(["ends with", link(e.pass_end)]);
+    if (e.pass != null && e.kind === "pass_end") refs.push(["pass", link(e.pass)]);
+    if (e.next_event != null) refs.push(["followed by", link(e.next_event)]);
+    if (e.previous_pass != null) refs.push(["previous pass", link(e.previous_pass) + (e.previous_ended_by ? ` <span class="muted">(ended by ${esc(e.previous_ended_by)})</span>` : "")]);
+    if (refs.length) h.push("<h3>Links</h3>" + kv(refs));
+
+    if (e.kind === "pass_begin") {
+      const info = m.passInfo.get(e.id);
+      const t = info.traffic;
+      h.push("<h3>Traffic</h3>" + kv([
+        ["pass", "#" + info.number], ["end", esc(info.reason) + (info.context ? ` <span class="muted">[${esc(info.context)}]</span>` : "")],
+        ["end caused by", esc(info.causeOp)],
+        ["loaded", `${t.mpLoaded.toFixed(2)} MP · ${FrameModel.fmtBytes(t.bytesLoaded)}`],
+        ["stored", `${t.mpStored.toFixed(2)} MP · ${FrameModel.fmtBytes(t.bytesStored)}`],
+      ]));
+      h.push("<h3>Attachments</h3>" + table(["slot", "load", "store", "guest address", "format", "size", "layout", ""],
+        (e.attachments || []).map((a) => [esc(a.role + (a.role === "color" ? " " + a.slot : "")),
+          `<span class="${a.load === "Load" ? "badge load" : a.load === "Clear" ? "badge clear" : ""}">${esc(a.load)}</span>`, esc(a.store),
+          `<span class="mono">${esc(a.addr || "-")}</span>`, esc(a.format || ""), esc(a.size ? a.size.join("×") : ""), esc(a.layout || ""),
+          esc([a.display ? "display buffer" : "", a.host_image || a.note || "", a.clear != null ? "clear " + JSON.stringify(a.clear) : ""].filter(Boolean).join(", "))])));
+      const kids = (m.rend.children.get(e.id) || []).map((id) => m.byId.get(id));
+      const counts = {};
+      for (const k of kids) counts[k.kind] = (counts[k.kind] || 0) + 1;
+      h.push(`<h3>Contents</h3><div>${Object.entries(counts).map(([k, n]) => `${n} ${esc(k)}`).join(", ")}</div>`);
+    }
+    if (e.shaders) h.push("<h3>Shaders</h3>" + kv(Object.entries(e.shaders).map(([k, v]) => [k, `<span class="mono">${esc(v)}</span>`])));
+    if (e.textures) h.push("<h3>Textures</h3>" + table(["guest address", "format", "size", "levels", "layers", ""],
+      e.textures.map((t) => [`<span class="mono">${esc(t.addr)}</span>`, esc(t.format), esc(t.size.join("×")), t.levels, t.layers, t.storage ? "storage" : ""])));
+    if (e.buffers) h.push("<h3>Buffers</h3>" + table(["kind", "guest address", "size", "stride", ""],
+      e.buffers.map((b) => [esc(b.kind), `<span class="mono">${esc(b.addr)}</span>`, b.size, b.stride || "", b.written ? "written" : ""])));
+    if (e.images) h.push("<h3>Images</h3>" + table(["image", "format", "from", "to"],
+      e.images.map((i) => [`<span class="mono">${esc(i.image)}</span>`, esc(i.format), esc(i.from), esc(i.to)])));
+    if (e.src || e.dst) h.push("<h3>Transfer</h3>" + kv([["source", `<span class="mono">${esc(JSON.stringify(e.src))}</span>`], ["destination", `<span class="mono">${esc(JSON.stringify(e.dst))}</span>`]]));
+
+    if (e.decoded && Object.keys(e.decoded).length) {
+      const d = e.decoded;
+      const other = Object.entries(d).filter(([k]) => k !== "registers");
+      h.push("<h3>Decoded</h3>");
+      if (other.length) h.push(kv(other.map(([k, v]) => [k, `<span class="mono">${esc(v)}</span>`])));
+      if (d.registers) h.push(table(["register", "name", "value"], d.registers.map((r) => [`<span class="mono">${esc(r.reg)}</span>`, esc(r.name || ""), `<span class="mono">${esc(r.value)}</span>`])));
+    }
+    if (e.raw) {
+      const lines = [];
+      for (let i = 0; i < e.raw.length; i += 8) lines.push(`+${String(i).padStart(3, " ")}  ${e.raw.slice(i, i + 8).join(" ")}`);
+      h.push(`<h3>Raw words (${e.words}${e.raw_truncated ? ", first " + e.raw.length + " shown" : ""})</h3><div class="raw">${esc(lines.join("\n"))}</div>`);
+    }
+    if (e.produced && e.produced.length) {
+      h.push(`<h3>Renderer events it caused (${e.produced.length})</h3>` + e.produced.slice(0, 500).map((id) => `<div>${link(id)}</div>`).join("") +
+        (e.produced.length > 500 ? `<div class="muted">… ${e.produced.length - 500} more</div>` : ""));
+    } else if (e.kind === "packet") {
+      h.push(`<h3>Renderer events it caused</h3><div class="muted">none (register state, synchronisation or work deferred to a later packet)</div>`);
+    }
+    if (FrameModel.isPs4(e) && e.kind !== "packet") {
+      const kids = m.ps4.children.get(e.id) || [];
+      h.push(`<h3>Contents</h3><div>${kids.length} item${kids.length === 1 ? "" : "s"}</div>`);
+    }
+    $("#detail").innerHTML = h.join("");
+  }
+  $("#detail").addEventListener("click", (ev) => {
+    const a = ev.target.closest("a[data-id]");
+    if (a) { ev.preventDefault(); select(+a.dataset.id, true); }
+  });
+
+  // ---- passes overview ----
+  function renderPasses() {
+    const m = state.model;
+    if (!m) return;
+    const rows = m.passes.map((p) => {
+      const info = m.passInfo.get(p.id);
+      return { id: p.id, number: info.number, scheduler: p.scheduler, area: p.area[0] * p.area[1], areaText: p.area.join("×"),
+        att: (p.attachments || []).length, attText: (p.attachments || []).map((a) => (a.role === "color" ? "C" + a.slot : a.role[0].toUpperCase()) + ":" + a.load[0] + a.store[0]).join(" "),
+        draws: p.draws, loaded: info.traffic.mpLoaded, stored: info.traffic.mpStored, bytes: info.traffic.bytesLoaded + info.traffic.bytesStored,
+        reason: info.reason + (info.context ? " [" + info.context + "]" : ""), cause: info.causeOp, same: !!p.same_targets_as_previous };
+    });
+    const { key, dir } = state.passSort;
+    rows.sort((a, b) => (a[key] < b[key] ? -dir : a[key] > b[key] ? dir : a.number - b.number));
+    const maxBytes = Math.max(1, ...rows.map((r) => r.bytes));
+    const totals = rows.reduce((t, r) => ({ l: t.l + r.loaded, s: t.s + r.stored, b: t.b + r.bytes, d: t.d + r.draws }), { l: 0, s: 0, b: 0, d: 0 });
+    const cols = [["number", "#"], ["scheduler", "queue"], ["area", "area"], ["draws", "draws"], ["loaded", "MP loaded"],
+      ["stored", "MP stored"], ["bytes", "traffic"], ["reason", "ended by"], ["cause", "PS4 command"], ["same", "same targets"],
+      ["attText", "attachments (load/store)"]];
+    const head = cols.map(([k, t]) => `<th data-k="${k}">${esc(t)}${key === k ? (dir > 0 ? " ▴" : " ▾") : ""}</th>`).join("");
+    const body = rows.map((r) => `<tr class="data" data-id="${r.id}"><td>${r.number}</td><td>${esc(r.scheduler)}</td><td>${esc(r.areaText)}</td>` +
+      `<td>${r.draws}</td><td>${r.loaded.toFixed(2)}</td><td>${r.stored.toFixed(2)}</td>` +
+      `<td><span class="bar" style="width:${Math.max(1, 80 * r.bytes / maxBytes)}px"></span> ${FrameModel.fmtBytes(r.bytes)}</td>` +
+      `<td>${esc(r.reason)}</td><td>${esc(r.cause)}</td><td>${r.same ? "yes" : ""}</td><td class="mono">${esc(r.attText)}</td></tr>`).join("");
+    $("#passes").innerHTML = `<div class="note">${rows.length} render passes, ${totals.d} draws · ${totals.l.toFixed(1)} MP loaded, ${totals.s.toFixed(1)} MP stored, ` +
+      `${FrameModel.fmtBytes(totals.b)} of attachment traffic (estimate: area × bytes per pixel, depth and stencil of one image counted once). Click a row to open the pass; click a heading to sort.</div>` +
+      `<table class="grid"><tr>${head}</tr>${body}</table>`;
+  }
+  $("#passes").addEventListener("click", (ev) => {
+    const th = ev.target.closest("th[data-k]");
+    if (th) {
+      const k = th.dataset.k;
+      state.passSort = { key: k, dir: state.passSort.key === k ? -state.passSort.dir : (k === "number" || k === "reason" || k === "cause" || k === "scheduler" ? 1 : -1) };
+      renderPasses();
+      return;
+    }
+    const tr = ev.target.closest("tr[data-id]");
+    if (tr) select(+tr.dataset.id, true);
+  });
+
+  // ---- summary ----
+  function mapTable(obj, unit) {
+    if (!obj) return "";
+    const entries = Object.entries(obj).sort((a, b) => b[1] - a[1]);
+    return table(["", unit || "count"], entries.map(([k, v]) => [esc(k), typeof v === "number" && unit === "bytes" ? FrameModel.fmtBytes(v) : esc(v)]));
+  }
+  function renderSummary() {
+    const m = state.model;
+    const s = m.json.summary || {};
+    const card = (v, k) => `<div class="card"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`;
+    const gb = (b) => (b / 1e9).toFixed(2) + " GB";
+    const h = [];
+    h.push(`<div class="cards">${[
+      card(s.packets, "PM4 packets"), card(s.draws, "draws"), card(s.dispatches, "dispatches"), card(s.render_passes, "render passes"),
+      card((s.attachment_megapixels_loaded || 0).toFixed(1) + " MP", "attachments loaded"), card((s.attachment_megapixels_stored || 0).toFixed(1) + " MP", "attachments stored"),
+      card(gb((s.attachment_bytes_loaded_estimate || 0) + (s.attachment_bytes_stored_estimate || 0)), "load+store traffic (est.)"),
+      card(s.queue_submits, "queue submits"), card(s.barriers, "barriers"), card(FrameModel.fmtBytes(s.bytes_copied), "copied"),
+      card(s.passes_with_same_targets_as_previous, "passes with the previous pass's targets"),
+    ].join("")}</div>`);
+    const fs = s.frame_stats;
+    h.push(kv([
+      ["captured", esc(m.json.captured_at)], ["trigger", esc(m.json.trigger)], ["build", esc(JSON.stringify(m.json.build))],
+      ["settings", `<span class="mono">${esc(JSON.stringify(m.json.settings))}</span>`],
+      ["frame stats at capture", fs ? `${fs.fps} FPS, worst frame ${fs.worst_frame_ms} ms, ${fs.draws_per_frame} draws/frame` : "(BB_FRAME_STATS off)"],
+      ["frame boundary", esc(m.json.frame_boundary)],
+    ]));
+    h.push("<h3>Pass ends by reason</h3>" + mapTable(s.pass_ends_by_reason));
+    h.push("<h3>Pass ends by reason and PS4 command</h3>" + mapTable(s.pass_ends_by_reason_and_cause));
+    if (s.attachment_ops) h.push("<h3>Attachment operations (per attachment per pass)</h3>" + table(["", "load", "clear", "don't care", "store", "store: don't care"],
+      Object.entries(s.attachment_ops).map(([k, v]) => [esc(k), v.load, v.clear, v.dont_care, v.store, v.store_dont_care])));
+    h.push("<h3>Largest passes (MP loaded + stored)</h3>" + (s.largest_passes || []).map((p) => `<div>${link(p.pass)} <span class="muted">${p.mp_loaded_plus_stored} MP</span></div>`).join(""));
+    if (s.cross_check) h.push("<h3>Cross-check: draw/dispatch packets and the renderer events they caused</h3>" + table(["opcode", "packets", "renderer events", "packets without exactly one"],
+      Object.entries(s.cross_check).map(([k, v]) => [esc(k), v.packets, v.renderer_events, v.packets_not_one_event])));
+    h.push("<h3>Draws that recorded no draw</h3>" + mapTable(s.draws_dropped));
+    h.push("<h3>Copies by operation</h3>" + mapTable(s.copies_by_op));
+    h.push("<h3>Bytes by operation</h3>" + mapTable(s.bytes_by_op, "bytes"));
+    h.push("<h3>Queue submits by reason</h3>" + mapTable(s.submits_by_reason));
+    h.push(`<h3>Waits for the GPU</h3><div>${s.gpu_waits} waits, ${s.gpu_wait_ms} ms</div>`);
+    h.push("<h3>Renderer events without a cause</h3>" + mapTable(s.unattributed_events));
+    h.push("<h3>Packets by opcode</h3>" + mapTable(s.packets_by_opcode));
+    $("#summary").innerHTML = h.join("");
+  }
+  $("#summary").addEventListener("click", (ev) => {
+    const a = ev.target.closest("a[data-id]");
+    if (a) { ev.preventDefault(); select(+a.dataset.id, true); }
+  });
+  function showSummaryDetail() {
+    const s = state.model.json.summary || {};
+    $("#detail").innerHTML = `<h2>${esc(state.model.json.captured_at || "")}</h2><div class="note">Select an item in the tree; the Summary tab has the counts.</div>` +
+      kv([["render passes", s.render_passes], ["draws", s.draws], ["PM4 packets", s.packets],
+        ["attachments loaded / stored", `${(s.attachment_megapixels_loaded || 0).toFixed(1)} / ${(s.attachment_megapixels_stored || 0).toFixed(1)} MP`]]) +
+      "<h3>Pass ends by reason</h3>" + mapTable(s.pass_ends_by_reason);
+  }
+})();
+</script>
+</body>
+</html>
